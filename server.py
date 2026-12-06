@@ -219,6 +219,8 @@ class App(BaseHTTPRequestHandler):
                     day=params.get("asof",["99991231"])[0]
                     if not re.fullmatch("[0-9]{8}",day):raise ValueError("日期格式错误")
                     mode=params.get("basis",["qfq"])[0]
+                    if match[2] and mode!="qfq":
+                        return self.json_response({"error":"个股日线 CSV 使用前复权（qfq）"},400,head)
                     start=params.get("start",[None])[0]
                     if start and (not re.fullmatch("[0-9]{8}",start) or start>day):raise ValueError("日期范围错误")
                     payload=stock_history.prices(c,match[1],day,mode,None if match[2] else 10000,start=start)

@@ -103,7 +103,7 @@ def run(a):
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("action",choices=["prepare","scheduled","daily","backfill","factors","calculate","init","full","export","gaps","status","audit"])
-    p.add_argument("--end",help="YYYYMMDD，收盘基准");p.add_argument("--code");p.add_argument("--basis",choices=access.MODES,default="qfq")
+    p.add_argument("--end",help="YYYYMMDD，收盘基准");p.add_argument("--code");p.add_argument("--basis",choices=("qfq",),default="qfq",help="个股日线按截至日向前复权")
     p.add_argument("--batch",type=int,help="每批最多核对的因子证券数、历史证券年度数");p.add_argument("--start",help="起始交易日期 YYYYMMDD")
     p.add_argument("--force",action="store_true",help="重拉指定范围，核对历史更正")
     a=p.parse_args()

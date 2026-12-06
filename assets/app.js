@@ -1571,7 +1571,8 @@ async function historicalBase(code, asof) {
     const request=fetch(url).then(async response=>{
       if (!response.ok) throw Error("无法读取前复权基准");
       const {anchor}=await response.json();
-      return anchor?.factor>0 ? {day:anchor.day,kind:"因子前复权",factor:anchor.factor} : null;
+      if(anchor?.factor>0)return {day:anchor.day,kind:"因子前复权",factor:anchor.factor};
+      return anchor?.archive_scale>0 ? {day:anchor.day,kind:"归档前复权",scale:anchor.archive_scale} : null;
     });
     stockArchives.set(key,request);
     request.catch(()=>{if(stockArchives.get(key)===request)stockArchives.delete(key);});
@@ -5369,7 +5370,7 @@ async function fullStock(code, asof = today()) {
       date(anchor?.day) +
       "，绝对因子 " +
       fmt(anchor?.factor, 5) +
-      "。因子缺失处留空。</p>" +
+      (anchor?.factor>0 ? "。缺少当日因子的价格留空。" : anchor?.archive_scale>0 ? "。按同源归档行情折算为基准日价格。" : "。缺少前复权基准，价格留空。") + "</p>" +
       chartHtml +
       '<h3 class="subhead">所选日参数</h3><div class="pills">' +
       [
@@ -5418,7 +5419,8 @@ async function fullStock(code, asof = today()) {
             fmt(x.h),
             fmt(x.l),
             fmt(x.c),
-            fmt(x.pre_close != null && x.factor > 0 && anchor?.factor > 0 ? x.pre_close * x.factor / anchor.factor : null),
+            fmt("raw_pre_close" in x ? x.pre_close :
+              x.pre_close != null && x.factor > 0 && anchor?.factor > 0 ? x.pre_close * x.factor / anchor.factor : null),
             fmt(x.pct_chg),
             fmt(x.vol, 0),
             fmt(x.amount),

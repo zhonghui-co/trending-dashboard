@@ -44,14 +44,42 @@ CREATE TABLE IF NOT EXISTS issue(code TEXT,lo TEXT,hi TEXT,reason TEXT,retry_aft
 CREATE TABLE IF NOT EXISTS daily_sync(day TEXT PRIMARY KEY,quotes INTEGER,factors INTEGER,updated TEXT);
 CREATE TABLE IF NOT EXISTS schedule(day TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS info(key TEXT PRIMARY KEY,value TEXT);
-CREATE VIEW IF NOT EXISTS adjusted_daily AS
- SELECT q.*,q.o*q.factor AS hfq_open,q.h*q.factor AS hfq_high,q.l*q.factor AS hfq_low,q.c*q.factor AS hfq_close
- FROM quote q;
 """
+# q is the trading day, a is the anchor quote. Never mix archival and factor
+# series within a window. Use the same projections for SQL readers and exports.
+QFQ_COLUMNS=tuple(zip(("o","h","l","c"),("qfq_open","qfq_high","qfq_low","qfq_close")))
+PRICE_PARAMS=("ma5","ma10","ma20","ma60","ema12","ema26","dif","dea","hist","white","yellow")
+QFQ_SELECT=", ".join(f"""case when a.factor>0 then
+    case when q.factor>0 then q.{k}*(1.0*q.factor/a.factor) end
+    when a.c>0 and a.ac>0 and q.ac>0 then q.a{k}*(1.0*a.c/a.ac) end as {name}"""
+    for k,name in QFQ_COLUMNS)
+ADJUSTED_VIEW=f"""CREATE VIEW adjusted_daily AS
+    with prices as (select q.code,q.day,q.vol,q.amount,q.cap,q.source,q.factor,
+        q.c as raw_close,q.prev as raw_pre_close,a.day as anchor_day,a.factor as anchor_factor,
+        case when a.factor>0 then case when q.factor>0 and m.basis='因子' then 1.0/a.factor end
+             when a.c>0 and a.ac>0 and q.ac>0 and m.basis='归档' then 1.0*a.c/a.ac end as metric_scale,
+        {", ".join("m."+k for k in PRICE_PARAMS)},
+        {QFQ_SELECT}
+        from quote q join quote a on a.code=q.code and a.day=(
+            select last.day from quote last where last.code=q.code order by last.day desc limit 1)
+        left join metric m on m.code=q.code and m.day=q.day)
+    select code,day,vol,amount,cap,source,factor,raw_close,raw_pre_close,anchor_day,anchor_factor,
+        qfq_open,qfq_high,qfq_low,qfq_close,qfq_open as o,qfq_high as h,qfq_low as l,qfq_close as c,
+        raw_pre_close*(qfq_close/nullif(raw_close,0)) as pre_close,
+        {", ".join(k+"*metric_scale as "+k for k in PRICE_PARAMS)}
+    from prices"""
+
 def db(path=None):
     path=Path(path or HDB);path.parent.mkdir(parents=True,exist_ok=True)
     c=sqlite3.connect(str(path),timeout=40);c.execute("pragma journal_mode=WAL");c.execute("pragma synchronous=NORMAL")
-    c.executescript(DDL);return c
+    c.executescript(DDL)
+    existing=c.execute("select sql from sqlite_master where type='view' and name='adjusted_daily'").fetchone()
+    if not existing or existing[0]!=ADJUSTED_VIEW:
+        with c:
+            c.execute("begin immediate")
+            c.execute("drop view if exists adjusted_daily")
+            c.execute(ADJUSTED_VIEW)
+    return c
 
 @contextlib.contextmanager
 def writer(path=None):

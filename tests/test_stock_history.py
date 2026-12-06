@@ -47,13 +47,35 @@ class Check(unittest.TestCase):
 
             self.assertEqual([q["c"] for q in view("20261102","qfq")],[10,10])
             self.assertEqual([q["c"] for q in view("20261030","qfq")],[20])
-            self.assertEqual([q["c"] for q in view("20261102","hfq")],[40,40])
+            with self.assertRaises(ValueError):view("20261102","hfq")
             self.assertEqual(view("20261102","qfq")[-1]["white"],10)
-            self.assertIsNone(view("20261103","hfq")[-1]["c"])
-            self.assertTrue(all(q["c"] is None for q in view("20261103","qfq")))
-            self.assertTrue(all(q["j"] is None and q["flags"] is None for q in view("20261103","qfq")))
+            archived=view("20261103","qfq")
+            self.assertEqual([q["c"] for q in archived],[None,None,9])
+            self.assertEqual(archived[-1]["white"],9)
+            self.assertTrue(all(q["j"] is None and q["flags"] is None for q in archived[:-1]))
             self.assertEqual(view("20261103","legacy")[-1]["c"],8.4)
             self.assertIsNone(view("20261103","legacy")[-1]["yellow"])
+
+    def test_adjusted_view_upgrade_and_previous_close(self):
+        with self.c:
+            self.c.execute("drop view adjusted_daily")
+            self.c.execute("create view adjusted_daily as select code,day,c*factor as hfq_close from quote")
+            self.c.executemany("insert into quote(code,day,o,h,l,c,prev,vol,factor) values(?,?,?,?,?,?,?,?,?)",[
+                (self.code,"20261030",19,22,18,20,18,123,2),
+                (self.code,"20261102",10,12,9,11,10,456,4),
+                ("000002.SZ","20261103",30,31,28,29,29,100,7)])
+        with contextlib.closing(history.db(self.path)) as db:
+            rows=db.execute("select day,o,h,l,c,pre_close,raw_pre_close,vol,anchor_day from adjusted_daily where code=? order by day",(self.code,)).fetchall()
+            self.assertEqual(rows,[("20261030",9.5,11,9,10,9,18,123,"20261102"),("20261102",10,12,9,11,10,10,456,"20261102")])
+            self.assertNotIn("hfq_close",[r[1] for r in db.execute("pragma table_info(adjusted_daily)")])
+        with contextlib.closing(api.read_db(self.path)) as db:
+            rows=api.prices(db,self.code,"20261105")["rows"]
+            self.assertEqual([(r["pre_close"],r["raw_pre_close"]) for r in rows],[(9,18),(10,10)])
+            self.assertAlmostEqual(rows[0]["pct_chg"],(10/9-1)*100,places=5)
+            self.assertEqual(api.prices(db,self.code,"20261030")["rows"][0]["pre_close"],18)
+            with self.c:
+                self.c.execute("update quote set factor=null where code=? and day='20261102'",(self.code,))
+            self.assertTrue(all(r["c"] is None and r["pre_close"] is None for r in api.prices(db,self.code,"20261105")["rows"]))
     def test_four_moving_averages_warm_edge_and_split(self):
         import datetime
         dates=[(datetime.date(2000,1,1)+datetime.timedelta(days=i*2)).strftime("%Y%m%d") for i in range(85)]

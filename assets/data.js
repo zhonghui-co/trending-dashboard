@@ -10,21 +10,22 @@ const Market = (() => {
     retainedStockPacks = new Set(),
     buffers = new Map();
   const src = () => "data/releases/" + window.TRelease + "/";
-  function requestScript(name, retry) {
+  function requestScript(name, retry, registered) {
     return new Promise((resolve, reject) => {
       const tag = document.createElement("script");
       tag.src = src() + name + ".js" + (retry ? "?retry=" + Date.now() : "");
-      tag.onload = resolve;
-      tag.onerror = () => {
+      const failed = () => {
         tag.remove?.();
         reject(Error("无法读取快照 " + window.TRelease + " 的 " + name + ".js"));
       };
+      tag.onerror = failed;
+      tag.onload = () => registered && !registered() ? failed() : resolve();
       document.head.appendChild(tag);
     });
   }
-  function load(name) {
+  function load(name, registered) {
     if (!fetched.has(name)) {
-      const request = requestScript(name, false).catch(() => requestScript(name, true)).catch(error => {
+      const request = requestScript(name, false, registered).catch(() => requestScript(name, true, registered)).catch(error => {
         fetched.delete(name);
         throw error;
       });
@@ -42,7 +43,7 @@ const Market = (() => {
         "未找到本地快照。请双击启动工作台，或运行 python3 engine/publish.py。",
       );
     await load("catalog");
-    await Promise.all(["ALL", "L1", "L2", "L3"].map(load));
+    await Promise.all(["ALL", "L1", "L2", "L3"].map(name => load(name)));
     lookup = new Map(TCatalog.stocks.map((r, i) => [r[0], i]));
   }
   const chartCache = new Map();
@@ -53,6 +54,7 @@ const Market = (() => {
   }
   const chartPages = new Map(), legacyChunks = new Map();
   window.TradeChartPage = (part, data) => {
+    if (!Array.isArray(data?.[0]) || !Array.isArray(data[1])) return;
     chartPages.set(part,data);
     if (chartPages.size > 256) {
       const oldest = chartPages.keys().next().value;
@@ -61,6 +63,7 @@ const Market = (() => {
     }
   };
   window.TradeChartChunk = (id, data) => {
+    if (!Array.isArray(data)) return;
     legacyChunks.set(id,data);
     if (legacyChunks.size > 12) {
       const oldest = legacyChunks.keys().next().value;
@@ -80,7 +83,7 @@ const Market = (() => {
     return range.years.map(year => parts[year]).filter(part => part != null);
   }
   function chartSource(id, range) {
-    const key = id + "/" + range.floor;
+    const key = id + "/" + range.floor + "/" + range.years.at(-1);
     if (chartCache.has(key)) return chartCache.get(key);
     const hist = TCatalog.chartHistory;
     const pages = yearPages(id, range), legacy = hist?.parts?.[id];
@@ -111,7 +114,8 @@ const Market = (() => {
   async function loadChart(id, range) {
     const legacy = TCatalog.chartHistory?.parts?.[id];
     const parts = legacy != null ? [legacy] : yearPages(id, range);
-    await Promise.all(parts.map(part => load("s"+part)));
+    await Promise.all(parts.map(part => load("s"+part, () =>
+      legacy != null ? legacyChunks.has(id) : chartPages.has(part))));
     const result = chartSource(id, range);
     if (!result) throw Error("历史行情分包未载入");
     return result;
@@ -141,7 +145,7 @@ const Market = (() => {
     });
     for (const [part, indices] of groups) {
       const name = "s" + part;
-      await load(name);
+      await load(name, () => packs.has(part));
       try {
         for (const index of indices) {
           const encoded = packs.get(part)?.[index];
@@ -272,7 +276,7 @@ const Market = (() => {
     if (idx === undefined) return;
     const part = TCatalog.stocks[idx][2];
     retainedStockPacks.add(part);
-    await load("s" + part);
+    await load("s" + part, () => packs.has(part));
   }
   function quote(code, t) {
     const idx = lookup.get(code);

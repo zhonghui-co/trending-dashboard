@@ -1430,8 +1430,9 @@ function stockAverages(get,days,start,end,history,base) {
     if(values.length>60)values.shift();
     if(i<start)continue;
     const row={};
+    const sameBasis=(frontFactors(q,days[i],history).factor>0) === (base.factor>0);
     for (const {key,period} of averageLines) {
-      row[key]=q[key]>0 ? q[key]*bar[3]/q.c :
+      row[key]=sameBasis && q[key]>0 ? q[key]*bar[3]/q.c :
         values.length>=period ? values.slice(-period).reduce((a,b)=>a+b,0)/period : null;
     }
     result.set(i,row);
@@ -1860,7 +1861,9 @@ async function renderStockPanel(state) {
   const note = $("stockReadout"),
     canvas = $("stockCanvas");
   const earlier = state.plot.start <= state.model.offset;
-  const local = localHTTP() && !frozenRevision && (earlier || TCatalog.seedEnd);
+  let base=snapshotBase(code,memo.t);
+  const needPrices=!base || Boolean(TCatalog.seedEnd);
+  const local = localHTTP() && !frozenRevision && (earlier || needPrices);
   // Snapshot bars are already in memory once the member list has finished loading.
   let archive = null,
     adjustedHistory = null,
@@ -1868,21 +1871,19 @@ async function renderStockPanel(state) {
   if (local) {
     note.textContent = "读取早期个股日线…";
     canvas.innerHTML = "";
-    const [history, prices] = await Promise.allSettled([
+    const [history, prices, anchor] = await Promise.allSettled([
       earlier ? stockHistoryWindow(code,"raw",state.model.dates,state.plot.start,state.model.t,TCatalog.days[0]) : null,
-      TCatalog.seedEnd ? stockHistoryWindow(code,"legacy",state.model.dates,state.plot.start,state.model.t,TCatalog.days[memo.t]) : null,
+      needPrices ? stockHistoryWindow(code,"legacy",state.model.dates,state.plot.start,state.model.t,today()) : null,
+      needPrices ? historicalBase(code,today()) : null,
     ]);
     if (history.status === "fulfilled") archive = history.value;
     else error = history.reason.message;
     if (prices.status === "fulfilled") adjustedHistory = prices.value;
     else error = prices.reason.message;
+    if (anchor.status === "fulfilled") base=anchor.value || base;
+    else error=anchor.reason.message;
   }
   if (!valid()) return;
-  let base=snapshotBase(code,memo.t);
-  if (base===undefined && localHTTP() && !frozenRevision) {
-    try {base=await historicalBase(code,today());} catch(e) {error=e.message;}
-    if (!valid()) return;
-  }
   const chart = reviewStockChart(state, code, archive, adjustedHistory, base);
   canvas.innerHTML = chart.svg;
   state.stockChart = chart;
@@ -2829,11 +2830,12 @@ function scanTechnical(days,quoteAt,base,legacy) {
     slow=slow==null?close:slow+(close-slow)*2/27;
     const dif=fast-slow;
     dea+=(dif-dea)*2/10;
-    const exact=D.number(q.k)&&D.number(q.d)&&D.number(q.j);
+    const sameBasis=q.method===(base.factor>0?1:2);
+    const exact=sameBasis&&D.number(q.k)&&D.number(q.d)&&D.number(q.j);
     const scale=close/q.c;
     const row={volume,up,k:exact?q.k:k,d:exact?q.d:d,j:exact?q.j:3*k-2*d,
-      dif:D.number(q.dif)?q.dif*scale:dif,dea:D.number(q.dea)?q.dea*scale:dea,
-      hist:D.number(q.hist)?q.hist*scale:2*(dif-dea),short:q.short,long:q.long,
+      dif:sameBasis&&D.number(q.dif)?q.dif*scale:dif,dea:sameBasis&&D.number(q.dea)?q.dea*scale:dea,
+      hist:sameBasis&&D.number(q.hist)?q.hist*scale:2*(dif-dea),short:q.short,long:q.long,
       brick:q.brick,previousBrick,previousDif,exact:exact&&D.number(q.hist)};
     previousBrick=q.brick;previousDif=row.dif;
     return row;
@@ -2980,6 +2982,7 @@ async function scanHistory(state,older) {
   const all=Market.chartDays(), range=Market.chartRange(state.day,state.batches+(older?1:0));
   const publishedStart=all[range.floor];
   const local=localHTTP()&&!frozenRevision;
+  const needPrices=local && (TCatalog.seedEnd || !snapshotBase(state.code,memo.t));
   let start=publishedStart;
   if(older && state.first && publishedStart>=state.first) {
     if(!local || state.first<="19901219"){state.full=true;return;}
@@ -2990,7 +2993,7 @@ async function scanHistory(state,older) {
     // Market regimes come from the same seeded three-year pages as today's review.
     const [market,raw,legacy]=await Promise.allSettled([Market.loadChart("ALL",range),
       local?stockArchive(state.code,"raw",start,state.day):null,
-      local && TCatalog.seedEnd?stockArchive(state.code,"legacy",start,state.day):null]);
+      needPrices?stockArchive(state.code,"legacy",start,state.day):null]);
     if(state!==scanState)return;
     if(market.status==="fulfilled"){
       state.marketSource=market.value;

@@ -55,6 +55,34 @@ test("损坏索引以及缺少个股分包时不发布空结果，修复后可�
   assert.deepEqual(Array.from(app.scan(0)),[0,2]);
 });
 
+function chartFixture() {
+  const chartHistory = {days:["20220104","20230103"], pages:{ALL:{"2022":118,"2023":119}}};
+  const files = {"catalog.js":"window.TCatalog="+JSON.stringify({chartHistory,days:["20240102"],stocks:[]}),
+    "ALL.js":"window.TSeries.ALL=[[33]]"};
+  for (const [i, close] of [11,22].entries())
+    files["s"+(118+i)+".js"]="window.TradeChartPage("+(118+i)+", [[],[["+i+","+close+"]]])";
+  return files;
+}
+test("起始年相同的两个复盘区间各自加载截止年行情",async () => {
+  const files = chartFixture();
+  const {app} = market(n => files[n] ?? "");
+  await app.ready();
+  const first = app.chartRange("20221230",1), extended = app.chartRange("20231229",1);
+  assert.equal((await app.loadChart("ALL",first)).rows[0][0],11);
+  assert.equal(app.chartSource("ALL",extended),null);
+  assert.equal((await app.loadChart("ALL",extended)).rows[1][0],22);
+});
+test("行业分包返回空脚本后可自动重试，也可在修复后同页重新载入",async () => {
+  const files = chartFixture();
+  let failures = 2;
+  const {app,requests} = market(n => n==="s118.js" && failures-- > 0 ? "" : files[n] ?? "");
+  await app.ready();
+  const range = app.chartRange("20221230",1);
+  await assert.rejects(app.loadChart("ALL",range),/s118\.js/);
+  assert.equal(requests.filter(u=>u.includes("s118.js")).length,2);
+  assert.equal((await app.loadChart("ALL",range)).rows[0][0],11);
+});
+
 const current = path.join(root,"data/current.js");
 const match = fs.existsSync(current) && fs.readFileSync(current,"utf8").match(/"([\da-f-]+)"/);
 test("实盘快照逐日重建结果与发布索引逐字节一致", {skip:!match}, async () => {

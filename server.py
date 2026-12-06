@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Serve public end-of-day assets on a fixed loopback origin. Personal data stays in the browser."""
+"""Serve the dashboard locally and on the LAN. Host administration stays on loopback."""
 import argparse
 from functools import lru_cache
 import calendar
@@ -32,10 +32,13 @@ import review
 import relative_returns
 import history_start
 import data_audit
+import lan
 from security_codes import lookup
 from scheduler import configure as scheduler
 
 HOST="127.0.0.1"; PORT=8765; ORIGIN="http://%s:%d"%(HOST,PORT)
+LAN_ENABLED=False
+LAN_URLS=[]
 PUBLIC=re.compile(r"/(?:index\.html|assets/reading/[a-f0-9]{16}\.(?:txt|pdf)|assets/(?:app\.js|data\.js|domain\.js|style\.css|course\.html)|data/current\.js|data/releases/[0-9]{8}-[a-f0-9]{8}/(?:s[0-9]+|catalog|scanner|ALL|L[123])\.js)\Z")
 lock=threading.Lock()
 prepare_queued=False
@@ -163,21 +166,38 @@ class App(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options","DENY");self.end_headers()
         if not head: self.wfile.write(data)
     def json_response(self,obj,code=200,head=False): self.send_bytes(code,json.dumps(obj,ensure_ascii=False).encode(),"application/json; charset=utf-8",head)
-    def host_ok(self): return self.headers.get("Host")==f"{HOST}:{PORT}"
+    def local_admin(self):
+        return self.client_address[0]==HOST and self.connection.getsockname()[0]==HOST
+    def host_ok(self):
+        address,port=self.connection.getsockname()[:2]
+        host=self.headers.get("Host")
+        if host!=f"{address}:{port}" and not (port==80 and host==address):
+            return False
+        return self.local_admin() or (LAN_ENABLED and lan.private_address(address)
+                                      and lan.private_address(self.client_address[0]))
+    def view_status(self):
+        state=standard_status()
+        if self.local_admin():
+            return dict(state,lanEnabled=LAN_ENABLED,lanUrls=LAN_URLS)
+        public={key:state[key] for key in ("app","version","apiVersion","running","relativeRanking")}
+        public.update(lanEnabled=True,message="主机正在准备行情。" if state["running"] else
+                      "主机行情已就绪。" if state["version"] else "等待主机完成行情初始化。")
+        return public
     def serve(self,head=False):
         if not self.host_ok(): return self.json_response({"error":"invalid host"},403,head)
         path=urlsplit(self.path).path
         if path=="/api/schedule":
+            if not self.local_admin():return self.json_response({"error":"请在主机管理定时任务。"},403,head)
             try:return self.json_response(scheduler.status(),head=head)
             except (OSError,subprocess.SubprocessError):return self.json_response({"error":"本机未返回任务状态。"},503,head)
         if path=="/api/chart/range":
-            state=standard_status()
+            state=self.view_status()
             try:state["first"]=first_published_day(ROOT,state["version"]) if state["version"] else None
             except (ValueError,OSError,KeyError,IndexError):state["first"]=None
             return self.json_response(state,head=head)
         if path=="/api/chart/history-start":
-            return self.json_response({"replay":history_start.available(),"job":standard_status()},head=head)
-        if path=="/api/status": return self.json_response(standard_status(),head=head)
+            return self.json_response({"replay":history_start.available(),"job":self.view_status()},head=head)
+        if path=="/api/status": return self.json_response(self.view_status(),head=head)
         if path in ("/api/review/turn","/api/review/breadth","/api/review/evidence","/api/review/coverage","/api/review/ranking"):
             q=parse_qs(urlsplit(self.path).query)
             param=lambda k,default="":q.get(k,[default])[0]
@@ -242,7 +262,7 @@ class App(BaseHTTPRequestHandler):
     def do_GET(self): self.serve()
     def do_HEAD(self): self.serve(True)
     def do_POST(self):
-        if not self.host_ok() or self.headers.get("Origin")!=ORIGIN or self.headers.get("X-Workbench")!="eod":
+        if not self.host_ok() or not self.local_admin() or self.headers.get("Origin")!=ORIGIN or self.headers.get("X-Workbench")!="eod":
             return self.json_response({"error":"local requests only"},403)
         if self.path in ("/api/schedule/install","/api/schedule/remove"):
             action=self.path.rsplit("/",1)[-1]
@@ -284,29 +304,39 @@ class App(BaseHTTPRequestHandler):
         start_update({"/api/prepare":"prepare","/api/sync":"daily","/api/init":"init","/api/full":"full"}[self.path]);self.json_response(standard_status(),202)
     def log_message(self,*args): pass
 def main():
-    global PORT,ORIGIN
-    p=argparse.ArgumentParser();p.add_argument("--open",action="store_true");p.add_argument("--port",type=int,default=8765);args=p.parse_args()
+    global PORT,ORIGIN,LAN_ENABLED,LAN_URLS
+    p=argparse.ArgumentParser();p.add_argument("--open",action="store_true");p.add_argument("--port",type=int,default=8765)
+    p.add_argument("--local-only",action="store_true",help="仅允许本机访问")
+    args=p.parse_args()
+    LAN_ENABLED=not args.local_only
+    addresses=lan.addresses() if LAN_ENABLED else []
     for port in range(args.port,args.port+8):
-        PORT=port;ORIGIN="http://%s:%d"%(HOST,PORT)
+        PORT=port;ORIGIN="http://%s%s"%(HOST,":"+str(PORT) if PORT!=80 else "")
+        LAN_URLS=[f"http://{ip}:{PORT}/" for ip in addresses]
         try:
-            http=ThreadingHTTPServer((HOST,PORT),App);break
+            http=ThreadingHTTPServer(("0.0.0.0" if LAN_ENABLED else HOST,PORT),App);break
         except OSError as exc:
             if exc.errno not in (48,98,10048):raise
             try:
                 opener=build_opener(ProxyHandler({}))
                 with opener.open(ORIGIN+"/api/status",timeout=2) as f: other=json.load(f)
             except (OSError,ValueError):continue
-            if other.get("apiVersion")==3 and other.get("relativeRanking") and other.get("instance")==installation_id():
+            if (other.get("apiVersion")==3 and other.get("relativeRanking") and other.get("instance")==installation_id()
+                and other.get("lanEnabled",False)==LAN_ENABLED):
                 if not other.get("running"):
                     try:
                         request=Request(ORIGIN+"/api/prepare",data=b"",headers={"Origin":ORIGIN,"X-Workbench":"eod"})
                         with opener.open(request,timeout=3):pass
                     except OSError:pass
                 print("工作台已运行",ORIGIN+"/")
+                for url in LAN_URLS:print("局域网访问　"+url)
                 if args.open:webbrowser.open(ORIGIN+"/")
                 return
     else:raise SystemExit("本机工作台端口已被占用，请通过 --port 指定端口。")
-    print("本机工作台　"+ORIGIN+"/\n保持此窗口开启。按 Control+C 关闭服务。",flush=True)
+    print("本机工作台　"+ORIGIN+"/")
+    for url in LAN_URLS:print("局域网访问　"+url)
+    if LAN_ENABLED and not LAN_URLS:print("未检测到局域网 IPv4 地址。连接 Wi-Fi 或网线后重新启动。")
+    print("保持此窗口开启。按 Control+C 关闭服务。",flush=True)
     start_update("prepare")
     if args.open: threading.Timer(.4,lambda:webbrowser.open(ORIGIN+"/")).start()
     try: http.serve_forever()

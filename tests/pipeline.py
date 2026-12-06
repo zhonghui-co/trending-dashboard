@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 BASE=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(BASE),str(BASE/"engine")]
@@ -35,6 +35,43 @@ class Fixture:
         raise ValueError(api)
 
 class Checks(unittest.TestCase):
+    def handler(self,address="127.0.0.1",peer="127.0.0.1"):
+        app=server.App.__new__(server.App)
+        app.connection=Mock()
+        app.connection.getsockname.return_value=(address,server.PORT)
+        app.client_address=(peer,50000)
+        app.headers={"Host":f"{address}:{server.PORT}"}
+        return app
+
+    def test_lan_dashboard_access(self):
+        with patch.object(server,"LAN_ENABLED",True):
+            app=self.handler("192.168.11.2","192.168.11.4")
+            app.send_bytes=Mock()
+            app.path="/index.html"
+            app.do_GET()
+            self.assertEqual(app.send_bytes.call_args.args[0],200)
+            app.json_response=Mock()
+            app.path="/api/status"
+            app.do_GET()
+            status=app.json_response.call_args.args[0]
+            self.assertTrue(status["lanEnabled"])
+            self.assertNotIn("lastJob",status)
+            self.assertNotIn("instance",status)
+            app.path="/api/schedule"
+            app.do_GET()
+            self.assertEqual(app.json_response.call_args.args[1],403)
+            app.path="/api/prepare"
+            app.headers.update({"Origin":server.ORIGIN,"X-Workbench":"eod"})
+            with patch.object(server,"start_update") as update:
+                app.do_POST()
+                self.assertEqual(app.json_response.call_args.args[1],403)
+                update.assert_not_called()
+            app.headers["Host"]=f"{server.HOST}:{server.PORT}"
+            self.assertFalse(app.host_ok())
+            self.assertFalse(self.handler("192.168.11.2","203.0.113.2").host_ok())
+        with patch.object(server,"LAN_ENABLED",False):
+            self.assertFalse(self.handler("192.168.11.2","192.168.11.4").host_ok())
+            self.assertTrue(self.handler().host_ok())
     def test_transient_errors_resume_without_committing_missing_fields(self):
         import history_ranges
         from unittest.mock import Mock,patch
@@ -51,7 +88,7 @@ class Checks(unittest.TestCase):
         self.assertFalse(server.status["running"])
 
     def test_local_provider_configuration(self):
-        h=server.App.__new__(server.App)
+        h=self.handler()
         responses=[]
         h.json_response=lambda payload,code=200:responses.append((code,payload))
         h.path="/api/provider"
@@ -79,7 +116,7 @@ class Checks(unittest.TestCase):
             self.assertEqual(key.read_text().strip(),"example-test-token")
 
     def test_three_year_backfill_endpoint(self):
-        app=server.App.__new__(server.App)
+        app=self.handler()
         app.headers={"Host":f"{server.HOST}:{server.PORT}","Origin":server.ORIGIN,"X-Workbench":"eod"}
         app.path="/api/chart/older"
         replies=[]
@@ -108,7 +145,7 @@ class Checks(unittest.TestCase):
         self.assertEqual(rules.needles(18,65),rules.DISPLAY_NEEDLE)
         self.assertTrue(rules.needles(18,70)&rules.NEEDLE)
     def test_routes(self):
-        h=server.App.__new__(server.App);h.headers={"Host":"127.0.0.1:8765"};out=[]
+        h=self.handler();out=[]
         h.send_bytes=lambda status,data,typ,head=False:out.append((status,len(data)))
         for path,status in [("/index.html",200),("/data/current.js",200),("/tushare.key",404),("/state/market.sqlite",404),("/api/status",200),("/api/account",404)]:
             h.path=path;h.do_GET();self.assertEqual(out[-1][0],status)

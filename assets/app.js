@@ -1907,7 +1907,7 @@ function bindRotation(focus) {
   const range = Market.chartRange(TCatalog.days[memo.t],memo.historyBatches);
   const stock = Market.chartSource(focus,range), market = Market.chartSource("ALL",range);
   const older = $("loadOlder");
-  const canBackfill = !range.more && Market.chartDays()[0]>"19901219" && localHTTP() && !frozenRevision;
+  const canBackfill = !range.more && Market.chartDays()[0]>"19901219" && hostControls() && !frozenRevision;
   older.hidden = !range.more && !canBackfill;
   older.textContent = range.more ? "加载更早 " + range.more + " 年" : "补取更早 3 年";
   older.disabled = true;
@@ -4482,8 +4482,10 @@ function csvImport() {
     }
   };
 }
-const localHTTP = () =>
+const hostControls = () =>
   location.protocol === "http:" && location.hostname === "127.0.0.1";
+let lanClient=false;
+const localHTTP = () => hostControls() || lanClient;
 function settings() {
   const i = memo.t,
     r = TSeries.ALL[i];
@@ -4507,10 +4509,11 @@ function settings() {
       'TuShare 盘后更新成功后才会发布新的复盘日。</p>' +
       (TCatalog.seedEnd === "20261103" ? '<p class="help">2026-11-03 归档核对：5,216 只个股收盘价与原库相符。按成分复算，全市场量能与归档一致，活筹少 0.05 亿。413 个可对照行业中，农林牧渔一级量能少 23.51 亿、活筹少 23.77 亿。历史图沿用归档值。</p>' : '') +
       '<div class="actions">' +
-      (localHTTP()
-        ? btn("sync", "更新盘后行情", "", "primary") + btn("fullSync","核验并补齐历史") + btn("schedule","定时更新") + btn("provider", "配置行情源") + (!frozenRevision && TCatalog.source==="TuShare" ? btn("dayAudit","核对当日覆盖") : "")
-        : "<p>双击项目中的「启动工作台.command」，即可在固定本机地址更新行情。</p>") +
-      '</div><div id="syncStatus" class="help"></div></div><div class="mini"><h3>本地账本</h3><p>个人账本和练习账本保存在当前浏览器 localStorage。固定使用同一浏览器和入口。更换浏览器、清理站点数据或由文件入口切换到本机地址前，先导出备份。</p><div class="actions">' +
+      (hostControls()
+        ? btn("sync", "更新盘后行情", "", "primary") + btn("fullSync","核验并补齐历史") + btn("schedule","定时更新") + btn("provider", "配置行情源")
+        : lanClient ? "<p>行情更新、密钥和定时任务由主机管理。</p>" : "<p>打开项目启动器即可更新行情。</p>") +
+      (localHTTP() && !frozenRevision && TCatalog.source==="TuShare" ? btn("dayAudit","核对当日覆盖") : "") +
+      '</div><div id="syncStatus" class="help"></div><div id="lanLinks" class="help" hidden></div></div><div class="mini"><h3>本地账本</h3><p>个人账本和练习账本保存在当前浏览器 localStorage。固定使用同一浏览器和入口。更换浏览器、清理站点数据或由文件入口切换到本机地址前，先导出备份。</p><div class="actions">' +
       btn("backup", "导出完整备份") +
       btn("restore", "从备份恢复") +
       '</div><p class="help">备份包含两套账本、成交、原始预案、笔记和实验设置。密钥只由本机行情更新程序读取。</p></div></div><h3 class="subhead">口径说明</h3><p class="help">量能口径逐股计算 EMA10(成交量，手) × 收盘价 × 100 并折合亿元。单日或连续两日涨跌幅之和严格高于 +6.5% 转多，低于 −4.5% 转空。活筹阈值为 +5.4% / −2.6%。白线为双重 EMA10，斜率比较三日前。确认 N 型使用收盘价左右各三日严格分形，连续同型保留更极端者，最近两对高低点同向才确认。该日线确认口径独立标记，不采用事后回画。</p><p class="help">账户均使用人民币。整手与 T+1 按普通沪深股票建模。停牌或缺日线、开盘触及价格限制时采用保守成交假设。实际账本按手工成交价和费用；组合收益以现金和未复权收盘市值计算，跨分红送转需另行核对。</p><div class="actions">' +
@@ -4570,6 +4573,16 @@ async function syncStatus(start) {
     if (!res.ok) throw Error("本机服务未响应");
     const x = await res.json();
     if (!$("syncStatus")) return;
+    const links=$("lanLinks");
+    if (links && hostControls() && x.lanUrls?.length) {
+      links.replaceChildren("局域网访问　");
+      for (const url of x.lanUrls) {
+        const link=document.createElement("a");
+        link.href=url;link.textContent=url;
+        links.append(link,"　");
+      }
+      links.hidden=false;
+    }
     out.textContent = x.providerConfigured === false && !x.running
       ? "可使用已下载的行情。要获取新交易日，请先配置 TuShare 密钥。"
       : x.message;
@@ -4793,6 +4806,11 @@ async function historyDownload(action) {
     location.assign("?version="+encodeURIComponent(existing.replay.version)+"&chartAt=first");
     return;
   }
+  if (!existing.job.running && !hostControls()) {
+    openOriginView();
+    notify("已到主机发布的历史起点 "+date(Market.chartDays()[0]));
+    return;
+  }
   if (!existing.job.running) {
     const r=await fetch(action==="first"?"/api/full":"/api/chart/older",{method:"POST",headers:{"X-Workbench":"eod"}});
     if(!r.ok)throw Error((await r.json()).error || "本机补取任务未启动");
@@ -4810,7 +4828,7 @@ async function historyDownload(action) {
       let link="";
       if(action==="first" && replay) link='<a class="btn" href="?version='+encodeURIComponent(replay.version)+'&chartAt=first">打开 '+date(replay.first)+' 起的行情</a>';
       if(job.version && job.version!==TCatalog.version) link+='<a class="btn" href="./?expandHistory=1&day='+today()+'">载入已发布的历史</a>';
-      if(!job.running && !link) link=btn("retryHistorical", "继续补取",action);
+      if(!job.running && !link && hostControls()) link=btn("retryHistorical", "继续补取",action);
       $("historyDownloadActions").innerHTML=link;
       if(job.running) setTimeout(pollHistory,2500);
     } catch(e) {if(seq===modalSeq) $("historyDownloadStatus").textContent=e.message;}
@@ -5504,9 +5522,10 @@ async function firstRun(brokenVersion=null) {
     try {
       const s=await fetch("/api/status").then(r=>r.json());
       const failed=s.lastJob?.ok===false || /积分、权限|未获有效响应/.test(s.message);
-      $("initCredentials").hidden=s.providerFromEnvironment || (s.providerConfigured && !failed);
-      $("initRetry").hidden=!s.providerConfigured || s.running;
-      out.textContent=s.providerConfigured ? s.message : "填写 TuShare 密钥后，应用将自动拉取日线、计算指标并核验交易日覆盖。";
+      $("initCredentials").hidden=!hostControls() || s.providerFromEnvironment || (s.providerConfigured && !failed);
+      $("initRetry").hidden=!hostControls() || !s.providerConfigured || s.running;
+      out.textContent=lanClient ? (s.running ? "主机正在准备日线，完成后自动打开。" : "请在运行工作台的电脑上完成行情初始化，完成后此页会自动打开。") :
+        s.providerConfigured ? s.message : "填写 TuShare 密钥后，应用将自动拉取日线、计算指标并核验交易日覆盖。";
       if(s.version && s.version!==brokenVersion){location.reload();return;}
     } catch {out.textContent="正在重新连接本机服务…";}
     timer=setTimeout(progress,3000);
@@ -5542,7 +5561,16 @@ async function showPreparation() {
   } catch {button.title="本机服务暂不可用";}
 }
 async function init() {
-  if (localHTTP() && !frozenRevision) {
+  if (!hostControls() && location.protocol==="http:" && /^[\d.]+$/.test(location.hostname)) {
+    try {
+      const res=await fetch("/api/status");
+      if (res.ok) {
+        const host=await res.json();
+        lanClient=host.app==="zhixing-eod" && host.lanEnabled===true;
+      }
+    } catch { /* A static copy can still read its published snapshot. */ }
+  }
+  if (hostControls() && !frozenRevision) {
     const host=await fetch("/api/status").then(r=>r.json());
     if (host.apiVersion!==3) {
       $("fatal").innerHTML='<section class="panel setup"><h2>此端口仍在运行旧版工作台</h2><p>打开本文件夹的启动器进入新版，或先关闭旧服务，再用原端口启动。原浏览器账本可在这里导出。</p><button id="oldBackup">导出此端口的账本</button></section>';

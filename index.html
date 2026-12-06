@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>知行 · 盘后交易工作台</title>
+    <link rel="stylesheet" href="assets/style.css" />
+  </head>
+  <body>
+    <header id="topbar" hidden>
+      <nav id="nav" role="tablist" aria-label="工作台功能"></nav>
+      <div class="global-tools">
+        <span id="asofDate" class="asof-date"></span>
+        <details id="replayMenu"><summary>历史回看</summary><div class="datepick">
+          <label for="day">回看交易日</label>
+          <button id="prev" aria-label="上一交易日" title="上一交易日">‹</button>
+          <select id="day" aria-label="复盘交易日"></select>
+          <button id="next" aria-label="下一交易日" title="下一交易日">›</button>
+        </div></details>
+        <button id="exitReplay" hidden>回到最新</button>
+        <a class="btn" id="liveRelease" href="./" hidden>返回当前行情</a>
+        <select id="bookMode" aria-label="当前账本">
+          <option value="personal">个人账本</option><option value="practice">练习账本</option>
+        </select>
+        <button id="settings">数据与备份</button>
+      </div>
+    </header>
+    <main>
+      <div id="fatal" role="status">正在读取本地行情…</div>
+      <div id="shell" hidden><div id="view" role="tabpanel"></div></div>
+    </main>
+    <dialog id="dialog">
+      <div class="modalTop">
+        <h2 id="dialogTitle"></h2>
+        <button id="close" aria-label="关闭">×</button>
+      </div>
+      <div id="dialogBody"></div>
+    </dialog>
+    <div id="toast" role="status"></div>
+    <script src="assets/domain.js"></script>
+    <script src="data/current.js"></script>
+    <script src="assets/data.js"></script>
+    <script src="assets/app.js"></script>
+  </body>
+</html>

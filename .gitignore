@@ -1,0 +1,16 @@
+.DS_Store
+.env
+.env.*
+*.key
+/state/
+/data/
+/assets/course.html
+/assets/reading/
+/runtime/*
+!/runtime/manifest.tsv
+__pycache__/
+*.pyc
+*.sqlite*
+*.db
+*.log
+*.zip

@@ -1,0 +1,235 @@
+"""Build the entire portable dataset exclusively from TuShare, checkpointed by trading day."""
+import concurrent.futures
+import contextlib
+import datetime as dt
+import math
+import json
+import os
+
+import history
+import history_ranges
+import publish
+import security_codes
+import stock_names
+from store import STATE, connect, day_cn, meta, put
+from sync import Provider, ProviderError, aggregates, refresh_members
+
+SOURCE = "TuShare"
+FIRST_DAY = "19901219"
+FIELDS = {
+    "daily":"ts_code,trade_date,open,high,low,close,pre_close,vol,amount",
+    "adj_factor":"ts_code,trade_date,adj_factor",
+    "daily_basic":"ts_code,trade_date,total_mv,free_share,turnover_rate_f",
+    "moneyflow":"ts_code,trade_date,buy_lg_amount,sell_lg_amount,buy_elg_amount,sell_elg_amount",
+    "stk_limit":"ts_code,trade_date,up_limit,down_limit",
+}
+
+def progress(action,lo,end,total,completed,day):
+    path=STATE/"progress.json";tmp=path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(dict(action=action,start=lo,end=end,expected=total,completed=completed,lastSaved=day)),encoding="utf8")
+    os.replace(tmp,path)
+
+def get_day(provider, day):
+    return next(history_ranges.fetch_days(provider,[day],FIELDS))[1]
+
+def valid_price(q):
+    values = [q.get(k) for k in ("open","high","low","close")]
+    return (all(isinstance(v,(float,int)) and math.isfinite(v) and v>0 for v in values)
+            and q["high"] >= max(values) and q["low"] <= min(values) and q["vol"] >= 0)
+
+def save_day(market, stocks, day, tables):
+    bars, quotes, rates = [], [], []
+    raw = tables["daily"]
+    if not raw or (day >= "20100101" and len(raw)<1000):
+        raise ProviderError(day+" 全市场日线为空或明显不全，该日将重试。")
+    basics=tables["daily_basic"]
+    if day>="20100101" and basics and len(raw.keys() & basics.keys()) < .97 * len(basics):
+        raise ProviderError(day+" 日线与每日指标的交易证券覆盖不匹配，保留断点。")
+    old_bars={r[0]:r[1:] for r in market.execute(
+        "select code,o,h,l,c,vol,factor,prev,cap,free,flow,up,down from bar where day=?", (day,))}
+    old_rates=dict(market.execute("select b.code,t.rate from bar b join turnover t using(code,day) where b.day=?",(day,))) if old_bars else {}
+    if any(code not in raw for code in old_bars):
+        raise ProviderError(day+" 返回的证券集合比已保存日线少，保留旧数据。")
+    for code, q in raw.items():
+        if not valid_price(q):
+            raise ProviderError(day+" "+code+" 日线范围异常。")
+        basic = tables["daily_basic"].get(code,{})
+        factor = tables["adj_factor"].get(code,{}).get("adj_factor")
+        if factor is not None and (not math.isfinite(factor) or factor<=0):
+            raise ProviderError(day+" "+code+" 复权因子无效。")
+        flow = tables["moneyflow"].get(code,{})
+        amounts = [flow.get(k) for k in ("buy_lg_amount","sell_lg_amount","buy_elg_amount","sell_elg_amount")]
+        net = (amounts[0]-amounts[1]+amounts[2]-amounts[3])/10000 if None not in amounts else None
+        lim = tables["stk_limit"].get(code,{})
+        cap = basic.get("total_mv")
+        cap = cap/10000 if cap is not None else None
+        price = (code,day,q["open"],q["high"],q["low"],q["close"],q["vol"])
+        bars.append((*price,factor,q.get("pre_close"),cap,basic.get("free_share"),net,lim.get("up_limit"),lim.get("down_limit")))
+        quotes.append((*price,q.get("amount"),q.get("pre_close"),factor,cap,SOURCE))
+        if basic.get("turnover_rate_f") is not None:
+            rates.append((code,day,basic["turnover_rate_f"]))
+    flags = [(q[0],) for q in quotes]
+    # Market availability is the final checkpoint. Replaying a partial pair of commits is idempotent.
+    with stocks:
+        stocks.executemany("insert or ignore into instrument(code,name,status) values(?,?,'待名录')",[(c,c) for c, in flags])
+        # Mark only quotes whose canonical OHLC, factor or auxiliary inputs changed.
+        old_quotes=dict((r[0],tuple(r[1:])) for r in stocks.execute("""
+            select code,o,h,l,c,vol,amount,prev,factor,cap from quote where day=?""",(day,)))
+        changed=[]
+        for q in quotes:
+            code=q[0];old=old_quotes.get(code)
+            current=q[2:-1]
+            if old is None or any(v!=old[i] for i,v in enumerate(current) if v is not None):
+                changed.append((code,))
+        stocks.executemany("""insert into state(code,dirty) values(?,1) on conflict(code) do update set dirty=1""",changed)
+        stocks.executemany("""insert into quote(code,day,o,h,l,c,vol,amount,prev,factor,cap,source)
+            values(?,?,?,?,?,?,?,?,?,?,?,?) on conflict(code,day) do update set
+            o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,vol=excluded.vol,amount=coalesce(excluded.amount,quote.amount),
+            prev=coalesce(excluded.prev,quote.prev),factor=coalesce(excluded.factor,quote.factor),cap=coalesce(excluded.cap,quote.cap),source=excluded.source""",quotes)
+        saved_factors=sum(q[9] is not None or (q[0] in old_quotes and old_quotes[q[0]][7] is not None) for q in quotes)
+        stocks.execute("insert or replace into daily_sync values(?,?,?,?)",(day,len(raw),saved_factors,day_cn().isoformat()))
+        stocks.execute("insert or ignore into schedule values(?)",(day,))
+    with market:
+        market.executemany("insert or ignore into universe values(?)",flags)
+        market.executemany("insert or ignore into stock values(?,?)",[(c,c) for c, in flags])
+        market.executemany("""insert into bar values(?,?,?,?,?,?,?,?,?,?,?,?,?,?) on conflict(code,day) do update set
+            o=excluded.o,h=excluded.h,l=excluded.l,c=excluded.c,vol=excluded.vol,factor=coalesce(excluded.factor,bar.factor),
+            prev=coalesce(excluded.prev,bar.prev),cap=coalesce(excluded.cap,bar.cap),free=coalesce(excluded.free,bar.free),
+            flow=coalesce(excluded.flow,bar.flow),up=coalesce(excluded.up,bar.up),down=coalesce(excluded.down,bar.down)""",bars)
+        market.executemany("insert or replace into turnover values(?,?,?)",rates)
+        nflow = market.execute("select count(flow) from bar where day=?", (day,)).fetchone()[0]
+        status = "已返回" if nflow==len(raw) else ("接口起始日前" if day<"20100101" else "资金待更新")
+        market.execute("insert or replace into availability values(?,?,?)",(day,SOURCE+" 盘后",status))
+        revised = bool(changed) or any(
+            r[0] not in old_bars or any(v!=old for v,old in zip(r[2:],old_bars[r[0]]) if v is not None)
+            for r in bars)
+        if revised or any(old_rates.get(code)!=rate for code,_,rate in rates):
+            put(market,"dirty_from",min(meta(market,"dirty_from") or day,day))
+
+def trading_days(provider, start, end):
+    days = set()
+    def calendar(year):
+        lo,hi=max(start,str(year)+"0101"),min(end,str(year)+"1231")
+        rows=provider.fetch("trade_cal","cal_date,is_open",exchange="SSE",start_date=lo,end_date=hi)
+        if not rows:raise ProviderError("没有收到交易日历 "+lo+"~"+hi)
+        return {r["cal_date"] for r in rows if lo<=r["cal_date"]<=hi and int(r["is_open"])}
+    years=range(int(start[:4]),int(end[:4])+1)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        for part in pool.map(calendar,years):days.update(part)
+    return sorted(days)
+
+def reference(market, stocks, provider, end):
+    checked=day_cn().strftime("%Y%m%d")
+    stock_names.refresh(market,provider,checked)
+    if meta(market,"members_asof") != checked:
+        print("从 TuShare 更新申万三级分类与历史成员…",flush=True)
+        with market:
+            refresh_members(market,provider,checked)
+    if history.info(stocks,"master_verified") != checked:
+        history.master(stocks,provider)
+    with market:
+        market.executemany("insert or replace into stock values(?,?)",stocks.execute("select code,name from instrument"))
+        put(market,"source",SOURCE)
+
+def publish_pending(market, stocks):
+    dirty = meta(market,"dirty_from")
+    if not dirty: return
+    done={d for d, in market.execute("select day from availability")}
+    if not done:return
+    expected={d for d, in stocks.execute("select day from schedule where day between ? and ?",(min(done),max(done)))}
+    gaps=expected-done
+    if gaps:
+        print("已有快照继续可用，待补连续区间",len(gaps),"日。",flush=True)
+        return
+    print("计算复权、黄白线与定式参数…",flush=True)
+    history.calculate(stocks)
+    print("计算市场与行业日 K 并发布…",flush=True)
+    with market: aggregates(market,dirty)
+    import review
+    review.freeze_known()
+    rev = publish.publish(market)
+    with market: put(market,"dirty_from",None)
+    return rev
+
+def run(action, end, start=None, batch=None, force=False, provider=None, repair_days=(), refresh_recent=False):
+    p=provider or Provider()
+    # UTC+8 cutoff is supplied by jobs.py, including when the host is abroad.
+    end_date=dt.datetime.strptime(end,"%Y%m%d").date()
+    recent=(end_date-dt.timedelta(days=3*365+1)).strftime("%Y%m%d")
+    lo=start or (FIRST_DAY if action=="full" else recent)
+    if lo>end: raise ValueError("起始日不能晚于截止日。")
+    with contextlib.closing(connect()) as market, history.writer() as stocks:
+        if meta(market,"source") not in (None,SOURCE):
+            raise ValueError("库来源不符，停止写入。")
+        security_codes.migrate(market,stocks)
+        reference(market,stocks,p,end)
+        bounds=market.execute("select min(day),max(day) from availability").fetchone()
+        if bounds[1] and end<bounds[0]:end=bounds[0]
+        if bounds[1] and lo>bounds[1]:lo=bounds[1]
+        days=trading_days(p,lo,end)
+        if not days: raise ProviderError("所选区间没有交易日。")
+        with stocks:
+            stocks.executemany("insert or ignore into schedule values(?)",[(day,) for day in days])
+        covered={r[0] for r in market.execute("select day from availability")}
+        completed={r[0] for r in stocks.execute("select day from daily_sync")}
+        missing=[day for day in days if force or day in repair_days or day not in covered or day not in completed]
+        already=set(days)&covered&completed
+        progress(action,lo,end,len(days),len(already),None)
+        retry=[]
+        if (action=="daily" or refresh_recent) and not force:
+            retry=[d for d in days[-5:] if d in covered and (d==days[-1] or market.execute(
+                "select 1 from bar where day=? and (factor is null or free is null or flow is null or up is null or down is null) limit 1",(d,)).fetchone())]
+        # Advance from the existing right edge first. For older history, each completed
+        # slice touches the published range, including when a scheduled batch is small.
+        phases=[]
+        if action=="full" and batch is None:
+            older=[]
+            widths=[]
+            history_days=missing
+            if not covered:
+                first=missing[-5:]
+                recent=missing[-130:-5]
+                if first:phases.append((first,True))
+                if recent:phases.append((recent,True))
+                history_days=missing[:-130]
+            if history_days:phases.append((history_days,False))
+        elif covered:
+            earliest=min(covered)
+            forward=[d for d in missing if d>=earliest]
+            if forward:phases.append((forward,False))
+            older=[d for d in missing if d<earliest]
+            widths=[]
+        else:
+            older=missing
+            widths=[5,125]
+        stop=len(older)
+        while stop:
+            width=widths.pop(0) if widths else 730
+            first=max(0,stop-width)
+            phases.append((older[first:stop],True))
+            stop=first
+        if retry:phases.append((sorted(set(retry)-set(missing)),False))
+        budget=batch
+        print("目标区间",lo,end,"开市",len(days),"日，待取",len(missing),"日",flush=True)
+        opening_pending=False
+        if action=="full":
+            import history_start
+            opening_pending=not history_start.build() and not covered.issuperset(days)
+        for group,backward in phases:
+            if budget is not None:
+                if budget<=0:break
+                group=group[-budget:] if backward else group[:budget]
+                budget-=len(group)
+            if not group:continue
+            for d,tables in history_ranges.fetch_days(p,group,FIELDS):
+                save_day(market,stocks,d,tables)
+                already.add(d)
+                if opening_pending and "19911231"<=d<="19920110":
+                    history_start.build()
+                    opening_pending=False
+                progress(action,lo,end,len(days),len(already),d)
+                print("已保存",d,flush=True)
+            publish_pending(market,stocks)
+        publish_pending(market,stocks)
+        print("本地数据目录",STATE,"范围",lo,end,"未完成交易日",len(set(days)-{d for d, in market.execute("select day from availability")}),flush=True)
+        return days

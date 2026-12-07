@@ -20,7 +20,7 @@ REVISION=re.compile(r"[0-9]{8}-[0-9a-f]{8}")
 
 def application_files():
     names=["LICENSE","README.md","index.html","jobs.py","server.py","package_product.py","start.sh","start.cmd",
-           "启动工作台.command","启用盘后定时任务.command","补齐全部个股历史.command"]
+           "启动工作台.command","deploy_pi.py","部署到树莓派.command","启用盘后定时任务.command","补齐全部个股历史.command"]
     files=[ROOT/n for n in names]
     for pattern in ("assets/*.js","assets/*.css","engine/*.py","scheduler/*.py","tests/*.py","tests/*.cjs","runtime/manifest.tsv"):
         files.extend(sorted(ROOT.glob(pattern)))

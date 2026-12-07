@@ -35,6 +35,7 @@ const plan = (id, code) => ({
   life: 1,
   reason: "测试原始预案",
   method: "B1",
+  evidence:{time:"2026-10-30T08:30:00Z"},
 });
 const opts = {
   cash: 30000,
@@ -166,4 +167,52 @@ test("缺失五日资金不能伪装为零净额，贡献分母为零另列", ()
   });
   r[0][5] = 4;
   assert.equal(D.flowWindow(r, 4).sum, null);
+});
+
+test("10送10除权日先中止组合，挂起的退出单不会按半价成交", () => {
+  const bars=days.map(()=>quote(20));
+  bars[2]= {...quote(10),factor:2};
+  const replay=D.portfolio([plan("p",code)],days,(_,t)=>bars[t],()=>"行业",{...opts,hold:1});
+  assert.equal(replay.pending.day,days[2]);
+  assert.deepEqual(replay.curve.map(v=>v.equity),[30000,30000]);
+  assert.equal(replay.events.filter(e=>e.side==="sell").length,0);
+  assert.equal(replay.drawdown,0);
+  assert.match(D.researchTrade(t=>bars[t],0,5,1,0,0).status,/待核算/);
+  assert.equal(D.actionBetween({c:20},{prev:19.99}),true);
+  assert.equal(D.actionBetween({c:20},{c:10}),true);
+  assert.equal(D.actionBetween({c:20,method:2,factor:1},{prev:20,method:2,factor:1.0001}),false);
+});
+
+test("分批送转与现金红利分别在可卖日和到账日生效", () => {
+  const book=D.blank();
+  book.capital=10000;
+  book.trades=[trade("one",0,"buy",100,20),trade("two",1,"buy",100,22)];
+  book.corporateActions=[{id:"div",code,lot:"one",day:days[2],shares:100,sellFrom:days[4],cash:30,payDay:days[3]}];
+  let at=D.ledger(book,days[2]);
+  assert.deepEqual([at.cash,at.receivable,at.holdings[0].qty,at.holdings[0].sellable,at.holdings[0].cost],[5800,30,300,200,4200]);
+  assert.equal(D.ledger(book,days[3]).cash,5830);
+  book.trades.push(trade("exit",3,"sell",300,11));
+  assert.throws(()=>D.validateBook(book),/可卖数量不足/);
+  book.trades.at(-1).day=days[4];
+  at=D.ledger(book,days[4]);
+  assert.deepEqual([at.cash,at.receivable,at.realized,at.holdings.length],[9130,0,-870,0]);
+  book.corporateActions.push({...book.corporateActions[0],id:"again"});
+  assert.throws(()=>D.validateBook(book),/已有公司行为/);
+});
+
+test("保存时点采用上海收盘及下一交易日开盘，默认排除补录与练习",()=>{
+  const base=plan("p",code);
+  const dated=time=>({...base,evidence:{time}});
+  assert.equal(D.planTiming(dated("2026-11-01T10:00:00Z"),days),"事前预案");
+  assert.equal(D.planTiming(dated("2026-11-02T01:30:00Z"),days),"事后补录");
+  const get=()=>quote(20), retro={...base,timing:"retro"};
+  assert.equal(D.portfolio([retro],days,get,()=>"A",opts).events.length,0);
+  assert.ok(D.portfolio([retro],days,get,()=>"A",{...opts,includeRetro:true}).events.some(e=>e.side==="buy"));
+});
+
+test("现金上限计入最低佣金，卖出单列印花税",()=>{
+  const p={...plan("fees",code),budget:10000};
+  const run=cash=>D.portfolio([p],days,()=>quote(20),()=>"A",{...opts,cash,hold:1,fee:1,minFee:5,sellTax:5,risk:100});
+  assert.equal(run(2000).events[0].status,"现金不足");
+  assert.equal(run(2005).curve.at(-1).equity,1994);
 });

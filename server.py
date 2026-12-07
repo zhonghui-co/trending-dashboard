@@ -51,6 +51,23 @@ def first_published_day(root,version):
     catalog=json.loads((root/"data/releases"/version/"catalog.js").read_text(encoding="utf8").split("=",1)[1].strip().rstrip(";"))
     return ((catalog.get("chartHistory") or {}).get("days") or catalog["days"])[0]
 
+def job_owner_alive(marker):
+    try:
+        pid=json.loads(marker.read_text())["pid"]
+        if type(pid) is not int or pid<=0:return False
+        if os.name=="nt":
+            import ctypes
+            kernel=ctypes.windll.kernel32
+            kernel.OpenProcess.restype=ctypes.c_void_p
+            handle=kernel.OpenProcess(0x100000,False,pid)
+            if not handle:return kernel.GetLastError()==5
+            try:return kernel.WaitForSingleObject(ctypes.c_void_p(handle),0)==258
+            finally:kernel.CloseHandle(ctypes.c_void_p(handle))
+        os.kill(pid,0)
+        return True
+    except PermissionError:return True
+    except (OSError,ValueError,KeyError,TypeError):return False
+
 def standard_status():
     token=ROOT/"tushare.key"
     configured=bool(os.environ.get("TUSHARE_TOKEN")) or (token.is_file() and token.stat().st_size>0)
@@ -59,12 +76,8 @@ def standard_status():
     directory=ROOT/"state/tushare"
     job=directory/"job-result.json"
     if directory.exists():
-        import filelock
-        if not result["running"]:
-            with (directory/"job.lock").open("a") as handle:
-                try:filelock.flock(handle,filelock.LOCK_EX|filelock.LOCK_NB)
-                except BlockingIOError:
-                    result.update(running=True,message="盘后任务运行中，已保存的日线可续接。")
+        if not result["running"] and job_owner_alive(directory/"job-owner.json"):
+            result.update(running=True,message="盘后任务运行中，已保存的日线可续接。")
         progress=directory/"progress.json"
         if result["running"] and progress.exists():
             try:
@@ -183,7 +196,7 @@ class App(BaseHTTPRequestHandler):
         public.update(lanEnabled=True,message="主机正在准备行情。" if state["running"] else
                       "主机行情已就绪。" if state["version"] else "等待主机完成行情初始化。")
         return public
-    def serve(self,head=False):
+    def serve(self,head=False,refresh=False):
         if not self.host_ok(): return self.json_response({"error":"invalid host"},403,head)
         path=urlsplit(self.path).path
         if path=="/api/schedule":
@@ -212,7 +225,7 @@ class App(BaseHTTPRequestHandler):
                     start=param("start")
                     if not re.fullmatch(r"[0-9]{8}",start) or not "19901219"<=start<day:
                         return self.json_response({"error":"比较区间无效"},400)
-                    data=relative_returns.rankings(version,start,day)
+                    data=relative_returns.rankings(version,start,day,refresh=refresh)
                 elif path.endswith("/coverage"):
                     data=data_audit.inspect(day,day)
                 elif path.endswith("/turn"):
@@ -264,6 +277,7 @@ class App(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.host_ok() or not self.local_admin() or self.headers.get("Origin")!=ORIGIN or self.headers.get("X-Workbench")!="eod":
             return self.json_response({"error":"local requests only"},403)
+        if urlsplit(self.path).path=="/api/review/ranking":return self.serve(refresh=True)
         if self.path in ("/api/schedule/install","/api/schedule/remove"):
             action=self.path.rsplit("/",1)[-1]
             try:

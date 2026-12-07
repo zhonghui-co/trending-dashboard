@@ -104,11 +104,16 @@ def master(c,p):
         if status=="L" and len(group)<3000:raise ProviderError("股票名录返回不足，未确认覆盖。")
         if status=="D" and not group:raise ProviderError("退市名录为空，无法确认全生命周期。")
         rows+=group
+    first={}
+    for r in rows:
+        if r.get("list_date"):
+            code=canonical(r["ts_code"])
+            first[code]=min(first.get(code,r["list_date"]),r["list_date"])
     with c:
         for r in rows:
             code=r["ts_code"]
             if ashare(code) and canonical(code)==code:
-                c.execute("insert or replace into instrument values(?,?,?,?,?)",(code,r["name"],r["list_date"],r.get("delist_date"),r.get("list_status")))
+                c.execute("insert or replace into instrument values(?,?,?,?,?)",(code,r["name"],first.get(code),r.get("delist_date"),r.get("list_status")))
                 c.execute("insert or ignore into state(code) values(?)",(code,))
         setinfo(c,"master_verified",day_cn().strftime("%Y%m%d"))
 

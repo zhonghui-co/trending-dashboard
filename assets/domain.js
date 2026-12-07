@@ -36,6 +36,7 @@
       capital: 100000,
       plans: [],
       trades: [],
+      corporateActions: [],
       notes: [],
       watch: [],
       watchInfo: {},
@@ -72,9 +73,40 @@
       realized = 0;
     const positions = {},
       seen = new Set();
-    for (const t of book.trades
-      .map((v, i) => ({ ...v, seq: i }))
-      .sort((a, b) => a.day.localeCompare(b.day) || a.seq - b.seq)) {
+    let receivable=0;
+    const events=book.trades.map((v,seq)=>({t:v,day:v.day,order:2,seq}));
+    const actions=book.corporateActions ?? [];
+    need(Array.isArray(actions),"公司行为格式错误。");
+    const batches=new Set();
+    for(const a of actions){
+      const batch=[a.lot,a.code,a.day].join("/");
+      need(!batches.has(batch),"该批次在该除权日已有公司行为，请合并登记。");
+      batches.add(batch);
+      need(a.id && !seen.has(a.id) && stockOK(a.code) && calendarDay(a.day) &&
+        Number.isSafeInteger(a.shares) && a.shares>=0 && number(a.cash) && a.cash>=0 && (a.cash>0 || a.shares>0) &&
+        (!a.shares || (calendarDay(a.sellFrom) && a.sellFrom>=a.day)) &&
+        (!a.cash || (calendarDay(a.payDay) && a.payDay>=a.day)), "公司行为日期、金额或数量有误。");
+      seen.add(a.id);
+      events.push({a,day:a.day,order:0,seq:0});
+      if(a.cash)events.push({a,day:a.payDay,order:1,seq:0});
+    }
+    const available=(lot,day)=>lot.sellFrom ? lot.sellFrom<=day : lot.day<day;
+    for(const e of events.sort((a,b)=>a.day.localeCompare(b.day)||a.order-b.order||a.seq-b.seq)){
+      if(e.a){
+        if(e.day>asof)continue;
+        const a=e.a;
+        if(e.order===1){cash=round(cash+a.cash);receivable=round(receivable-a.cash);continue;}
+        const lots=positions[a.code] || [];
+        const eligible=lots.filter(l=>l.origin===a.lot && l.qty>0 && l.day<a.day);
+        need(eligible.length>0,"除权日前找不到该买入批次的持仓。");
+        const qty=eligible.reduce((n,l)=>n+l.qty,0);
+        const unit=eligible.reduce((n,l)=>n+l.qty*l.unit,0)/(qty+a.shares);
+        for(const lot of eligible)lot.unit=unit;
+        if(a.shares)lots.push({day:a.day,sellFrom:a.sellFrom,origin:a.lot,qty:a.shares,unit,plan:eligible[0].plan});
+        receivable=round(receivable+a.cash);realized+=a.cash;
+        continue;
+      }
+      const t=e.t;
       need(t.id && !seen.has(t.id), "成交编号重复。");
       seen.add(t.id);
       need(
@@ -98,20 +130,21 @@
         cash = round(cash - cost);
         lots.push({
           day: t.day,
+          origin:t.id,
           qty: t.qty,
           unit: cost / t.qty,
           plan: t.plan || "",
         });
       } else {
         need(
-          lots.filter((x) => x.day < t.day).reduce((n, x) => n + x.qty, 0) >=
+          lots.filter((x) => available(x,t.day)).reduce((n, x) => n + x.qty, 0) >=
             t.qty,
           t.day + " 可卖数量不足，新买批次下一交易日解锁。",
         );
         let left = t.qty,
           cost = 0;
         for (const lot of lots) {
-          if (lot.day >= t.day || !left) continue;
+          if (!available(lot,t.day) || !left) continue;
           const q = Math.min(left, lot.qty);
           cost += q * lot.unit;
           lot.qty -= q;
@@ -123,13 +156,13 @@
       }
     }
     return {
-      cash,
+      cash,receivable,
       realized: round(realized),
       holdings: Object.entries(positions)
         .map(([code, lots]) => {
           const qty = lots.reduce((s, r) => s + r.qty, 0),
             sellable = lots
-              .filter((r) => r.day < asof)
+              .filter((r) => available(r,asof))
               .reduce((s, r) => s + r.qty, 0);
           return {
             code,
@@ -382,6 +415,25 @@
       return "缺限价且开盘在极值，保守跳过";
     return "";
   }
+  function actionBetween(previous,bar) {
+    if (!previous || !bar || previous===bar)return false;
+    if (previous.factor>0 && bar.factor>0 && previous.method===bar.method && bar.method!==2)
+      return Math.abs(previous.factor/bar.factor-1)>1e-7;
+    if(previous.c>0 && bar.prev>0)return Math.abs(previous.c-bar.prev)>0.005;
+    return true; // No comparable factor or ex-rights reference for these raw prices.
+  }
+  function planTiming(plan,days) {
+    if(plan.timing==="exercise" || plan.id?.startsWith("exercise-"))return "练习样例";
+    if(plan.timing==="retro")return "事后补录";
+    const saved=Date.parse(plan.evidence?.time);
+    if(!Number.isFinite(saved))return "时点未核验";
+    const at=(day,clock)=>Date.parse(day.slice(0,4)+"-"+day.slice(4,6)+"-"+day.slice(6)+"T"+clock+"+08:00");
+    if(saved<at(plan.day,"15:00:00"))return "时点未核验";
+    const next=days.find(day=>day>plan.day);
+    if(next)return saved<at(next,"09:30:00")?"事前预案":"事后补录";
+    if(saved<at(plan.day,"23:59:59"))return "事前预案";
+    return "时点未核验";
+  }
   function researchTrade(get, t, end, hold, fee, slip) {
     const ent = t + 1;
     if (ent > end) return { status: "尚无下一交易日" };
@@ -389,16 +441,13 @@
       why = fillable(first, "buy");
     if (why) return { status: why };
     const entry = first.o * (1 + slip / 10000);
-    let worst = 0;
+    let worst = 0,previous=first;
     for (let k = ent; k <= end; k++) {
       const bar = get(k);
       if (!bar) continue;
-      if (
-        first.factor &&
-        bar.factor &&
-        Math.abs(bar.factor / first.factor - 1) > 0.009
-      )
-        return { status: "跨除权／复权尺度变化，待核算", ent, entry };
+      if (k>ent && actionBetween(previous,bar))
+        return { status: "除权或价格口径待确认，待核算", ent, entry };
+      previous=bar;
       if (k >= ent + hold && !fillable(bar, "sell")) {
         const exit = bar.o * (1 - slip / 10000);
         return {
@@ -417,6 +466,8 @@
     return { status: "窗口内尚未退出", ent, entry, mae: worst };
   }
   function portfolio(plans, days, get, sector, opts) {
+    const minFee=opts.minFee ?? 0, sellTax=opts.sellTax ?? 0;
+    const commission=amount=>Math.max(minFee,amount*opts.fee/10000);
     const {
       cash: capital,
       risk,
@@ -439,6 +490,7 @@
         maxHold > 0 &&
         Number.isInteger(hold) &&
         hold > 0 &&
+        number(minFee) && minFee>=0 && number(sellTax) && sellTax>=0 &&
         fee >= 0 &&
         slip >= 0,
       "组合参数无效。",
@@ -450,8 +502,9 @@
       events = [],
       curve = [],
       lastPrice = {};
+    let pending=null;
     const queue = plans
-      .filter((p) => p.action === "拟参与")
+      .filter((p) => p.action === "拟参与" && (opts.includeRetro || planTiming(p,days)==="事前预案"))
       .map((p) => ({ ...p, t: days.indexOf(p.day) }))
       .filter((p) => p.t >= 0)
       .sort(
@@ -462,6 +515,12 @@
           a.id.localeCompare(b.id),
       );
     for (let t = 0; t < days.length; t++) {
+      const affected=open.find(lot=>actionBetween(lot.lastBar,get(lot.code,t)));
+      if(affected){
+        pending={day:days[t],id:affected.id,code:affected.code,status:"除权或价格口径待确认，组合暂停核算"};
+        events.push(pending);
+        break;
+      }
       const val = (lot, field) =>
         get(lot.code, t)?.[field] ?? lastPrice[lot.code] ?? lot.entry;
       for (let i = open.length - 1; i >= 0; i--) {
@@ -479,7 +538,8 @@
           continue;
         }
         const price = q.o * (1 - slip / 10000);
-        cash += price * lot.qty * (1 - fee / 10000);
+        const amount=price*lot.qty;
+        cash += amount-commission(amount)-amount*sellTax/10000;
         events.push({
           day: days[t],
           code: lot.code,
@@ -495,6 +555,9 @@
         if (p.done || t <= p.t || t > p.t + p.life) continue;
         const q = get(p.code, t);
         let why = fillable(q, "buy");
+        const previous=p.previous || (p.evidence?.c ? p.evidence : get(p.code,p.t));
+        if(q)p.previous=q;
+        if(q && actionBetween(previous,q)){p.done=true;events.push({day:days[t],id:p.id,code:p.code,status:"预案价位跨除权，需重新确认"});continue;}
         if (why && t < p.t + p.life) {
           events.push({
             day: days[t],
@@ -520,7 +583,7 @@
               .filter((l) => sector(l.code, t) === sid)
               .reduce((s, l) => s + l.qty * val(l, "o"), 0);
           const budget = Math.min(p.budget, (equity * risk) / 100);
-          const cashRoom = cash / (1 + fee / 10000),
+          const cashRoom = Math.min(cash-minFee,cash / (1 + fee / 10000)),
             sectorRoom = (equity * industry) / 100 - used;
           qty = sizeBuy(
             p.code,
@@ -543,11 +606,12 @@
           events.push({ day: days[t], id: p.id, code: p.code, status: why });
           continue;
         }
-        cash -= qty * price * (1 + fee / 10000);
+        cash -= qty*price+commission(qty*price);
         open.push({
           id: p.id,
           code: p.code,
           entry: price,
+          lastBar:q,
           qty,
           buy: t,
           stop: p.stop,
@@ -567,7 +631,7 @@
       const exposure = {};
       for (const lot of open) {
         const q = get(lot.code, t);
-        if (q) lastPrice[lot.code] = q.c;
+        if (q) {lastPrice[lot.code] = q.c;lot.lastBar=q;}
         if (!lot.intent && q && q.c < lot.stop) lot.intent = "收盘失效";
         if (!lot.intent && t - lot.buy + 1 >= lot.hold)
           lot.intent = "持有期到期";
@@ -585,7 +649,7 @@
         largest: Math.max(0, ...Object.values(exposure)) / equity,
       });
     }
-    return { curve, events, drawdown, open };
+    return { curve, events, drawdown, open, pending };
   }
   root.TradeDomain = {
     bits,
@@ -604,7 +668,7 @@
     flowWindow,
     gate,
     fillable,
-    researchTrade,
+    planTiming,actionBetween,researchTrade,
     portfolio,
     sizeBuy,
   };

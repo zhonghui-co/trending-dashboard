@@ -51,6 +51,9 @@ class Review(unittest.TestCase):
 
     def test_turn_excludes_future_b1_and_outcome(self):
         day=self.days[120]
+        self.assertFalse(review.frozen_turn(day,0,self.days[122],None)["frozen"])
+        self.assertFalse((review.STATE/"reviews.sqlite").exists())
+        review.freeze_known()
         r=review.frozen_turn(day,0,self.days[122],None)
         self.assertTrue(r["frozen"])
         self.assertEqual(r["start"],self.days[118])

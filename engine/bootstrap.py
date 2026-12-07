@@ -8,6 +8,7 @@ import direct
 import history
 import snapshot_integrity
 import store
+import security_codes
 from security_codes import VERSION
 
 def read_json(path, script=False):
@@ -24,7 +25,7 @@ def snapshot_days():
     folder=root/"releases"/version
     cat=read_json(folder/"catalog.js",True) or {}
     try:
-        if cat.get("version")!=version or cat.get("identityVersion")!=VERSION:return []
+        if cat.get("version")!=version or cat.get("identityVersion")!=VERSION or cat.get("sampleRule")!="close-to-close-v2":return []
         pages=cat.get("chartHistory") or {}
         parts={row[2] for row in cat["stocks"]}
         if cat.get("nameHistoryPart"):parts.add(cat["nameHistoryPart"])
@@ -41,6 +42,7 @@ def run(end):
     token=store.ROOT/"tushare.key"
     configured=bool(os.environ.get("TUSHARE_TOKEN") or (token.is_file() and token.stat().st_size))
     with contextlib.closing(store.connect()) as market, history.writer() as stocks:
+        security_codes.migrate(market,stocks)
         bars=dict(market.execute("select day,count(*) from bar group by day"))
         quotes=dict(stocks.execute("select day,count(*) from quote group by day"))
         checkpoints={d:(n,f) for d,n,f in stocks.execute("select day,quotes,factors from daily_sync")}
@@ -65,15 +67,24 @@ def run(end):
                 where not exists(select 1 from state s where s.code=i.code)
                 and exists(select 1 from quote q where q.code=i.code)""")
         needs_calc=stocks.execute("select 1 from state where dirty=1 or version is null or version<>? limit 1",(history.PARAM_VERSION,)).fetchone()
-        if availability and (needs_calc or retry or sorted(availability)!=cached or availability!=series or availability!=candles):
+        if availability and (needs_calc or sorted(availability)!=cached):
+            with market:store.put(market,"snapshot_dirty",True)
+        if availability and (retry or availability!=series or availability!=candles):
             with market:store.put(market,"dirty_from",min(availability))
         scheduled=[r[0] for r in stocks.execute("select day from schedule order by day")]
         certificate=read_json(store.STATE/"verified.json") or {}
-        clean=(cached and cached==scheduled and not retry and not needs_calc and not store.meta(market,"dirty_from") and certificate.get("through")==end and certificate.get("version")==read_json(store.ROOT/"data/current.js",True))
+        current=direct.publish.is_current(market,history.info(stocks,"calculation_epoch"))
+        snapshot_dirty=store.meta(market,"snapshot_dirty")
+        data_dirty=store.meta(market,"dirty_from")
+        version=read_json(store.ROOT/"data/current.js",True)
+        clean=(cached and cached==scheduled and current and not retry and not needs_calc
+               and not data_dirty and not snapshot_dirty and certificate.get("through")==end
+               and certificate.get("securityCoverage") and certificate.get("version")==version)
         if clean:
             print("已核对本地行情，共 %d 个交易日。"%len(cached),flush=True)
             return
-        if not configured and not retry and availability==set(scheduled) and availability and store.meta(market,"dirty_from"):
+        locally_ready=availability and availability==set(scheduled) and not retry
+        if locally_ready and (snapshot_dirty or (not configured and (data_dirty or not current))):
             direct.publish_pending(market,stocks)
             cached=snapshot_days()
     if not configured:
@@ -86,11 +97,11 @@ def run(end):
     result=data_audit.inspect(days[0],days[-1])
     totals=result["覆盖条数"]
     if (snapshot_days()!=days or result["开市日"]!=len(days) or result["按日两库及市场走势缺口"]
-        or result["复权参数缺口日期"]):
+        or result["复权参数缺口日期"] or result["证券覆盖核验"]["pending"] or result["证券覆盖核验"]["unchecked"]):
         raise ValueError("交易日、快照或复权参数未通过完整性校验，将在下次启动时复查。")
     certificate={"through":end,"first":days[0],"last":days[-1],"days":len(days),
                  "version":read_json(store.ROOT/"data/current.js",True),"counts":totals,
-                 "partialDays":len(result["部分字段缺数日期"])}
+                 "securityCoverage":result["证券覆盖核验"],"partialDays":len(result["部分字段缺数日期"])}
     dest=store.STATE/"verified.json";tmp=dest.with_suffix(".tmp")
     tmp.write_text(json.dumps(certificate,ensure_ascii=False),encoding="utf8")
     os.replace(tmp,dest)

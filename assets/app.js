@@ -961,7 +961,7 @@ function homePage() {
     if(!active())return;
     const rows=holdings.map(h=>{
       const q=Market.quote(h.code,t), lots=h.lots.filter(l=>l.qty>0);
-      const conditions=lots.map(l=>holdingCondition(ledger.plans.find(p=>p.id===l.plan && p.day<=day),q));
+      const conditions=lots.map(l=>holdingCondition(ledger.plans.find(p=>p.id===l.plan && p.day<=day),q,l,ledger,day));
       const breach=conditions.includes("收盘跌破认错位"), dd=Boolean(q?.flags & D.bits.dd);
       return {code:h.code,qty:h.qty,priority:breach?0:dd?1:2,status:[...new Set(conditions),...(dd?["DD"]:[])].join(" / ")};
     }).sort((a,b)=>a.priority-b.priority || a.code.localeCompare(b.code));
@@ -1148,7 +1148,7 @@ function lineState(q) {
 }
 async function reviewRequest(kind, params) {
   const query = new URLSearchParams({...params, version:TCatalog.version});
-  const response = await fetch("/api/review/" + kind + "?" + query);
+  const response = await fetch("/api/review/" + kind + "?" + query, kind==="ranking" && hostControls() ? {method:"POST",headers:{"X-Workbench":"eod"}} : {});
   const result = await response.json();
   if (!response.ok) throw Error(result.error || "复盘资料暂不可用");
   return result;
@@ -1257,7 +1257,7 @@ async function showMarketLinks(state, body) {
       state.linkResults = members.map((st) => {
         const intervals = st[3].filter((m) => m[0] === focus);
         const price = (i) =>
-          intervals.some((m) => m[1] <= dates[i] && dates[i] < m[2])
+          st[4]!==dates[i] && intervals.some((m) => m[1] <= dates[i] && dates[i] < m[2])
             ? Market.quote(st[0], i - offset)?.pct
             : null;
         const parent = (i) => (model.rows[i][7] > 1 ? sp(i) : null);
@@ -3422,11 +3422,12 @@ function planForm(code, relation = "") {
     notify("该日无行情，无法冻结预案");
     return;
   }
+  const retro=Boolean(frozenRevision) || memo.t<TCatalog.days.length-1;
   const links = book().plans.filter((p) => p.code === code && p.day <= today());
   modal(
     "写预案 · " + name(code),
     '<form id="planForm"><p class="help">'+(memo.book==="practice"?"练习账本":"个人账本")+' · 冻结 ' +
-      date(today()) +
+      date(today()) + (retro?" · 事后补录，默认从回放剔除":"") +
       ' 收盘证据。下一交易日开始评估。新仓买入当日锁定。</p><div class="formgrid">' +
       select(
         "action",
@@ -3493,6 +3494,7 @@ function planForm(code, relation = "") {
         id: safeid(),
         code,
         day: today(),
+        timing:retro?"retro":"live",
         method,
         ref,
         reason: f.get("reason").trim(),
@@ -3717,7 +3719,7 @@ function bookPage() {
         plans.map((p) => [
           btn("planDetail", name(p.code), p.id, "link"),
           date(p.day),
-          tag(p.action),
+          tag(p.action)+" "+esc(D.planTiming(p,TCatalog.days)),
           esc(p.method),
           fmt(p.max) + " / " + fmt(p.stop),
           btn("planDetail", "查看与跟进", p.id, "link"),
@@ -3737,18 +3739,23 @@ function bookPage() {
         ]),
       ),
   };
+  const actions=(b.corporateActions || []).filter(a=>a.day<=d);
+  pages.actions=()=>table(["证券","除权日","买入批次","新增股数","可卖日","净红利 / 元","到账日","操作"],actions.slice().reverse().map(a=>[
+    esc(name(a.code)),date(a.day),date(b.trades.find(t=>t.id===a.lot).day),a.shares,a.shares?date(a.sellFrom):"—",fmt(a.cash),a.cash?date(a.payDay):"—",btn("corporate","更正",a.id,"link")
+  ]),"按券商交割记录登记每个买入批次实际获配的股数与净红利。");
   const sections = [
     ["lots", "持仓批次 " + snap.holdings.length], ["plans", "盘后预案 " + plans.length],
-    ["trades", "实际成交 " + trades.length],
+    ["trades", "实际成交 " + trades.length], ["actions","公司行为 "+actions.length],
   ];
   $("view").innerHTML =
     '<div class="toolbar">' +
     btn("trade", "补记实际成交", "", "primary") +
     btn("importTrades", "导入成交 CSV") +
+    btn("corporate","登记分红送转") +
     btn("capital", "设置初始资金") +
     (memo.book === "practice" ? btn("example", "载入练习预案") : "") +
     '</div><div class="kpis">' +
-    kpi("可用现金", money(snap.cash), "初始资金 " + money(b.capital)) +
+    kpi("可用现金", money(snap.cash), "初始 " + money(b.capital)+" · 应收红利 "+money(snap.receivable)) +
     kpi("已实现盈亏", signed(snap.realized), "按先进先出计入费用") +
     kpi("持有证券", String(snap.holdings.length), "按成交批次维护") +
     kpi("收盘预案", String(plans.length), "截至 " + date(d)) +
@@ -3768,7 +3775,7 @@ function planDetail(id) {
     '<div class="mini"><p>' +
       date(p.day) +
       "　" +
-      tag(p.action) +
+      tag(p.action) + " " + esc(D.planTiming(p,TCatalog.days)) +
       "　" +
       esc(p.method) +
       "</p><p>" +
@@ -3816,6 +3823,38 @@ function planDetail(id) {
       btn("related", "建立关联预案", id) +
       "</div>",
   );
+}
+function corporateForm(id="") {
+  const entry=(book().corporateActions || []).find(a=>a.id===id);
+  const buys=book().trades.filter(t=>t.side==="buy" && t.day<today());
+  if(!buys.length){notify("先登记除权日前的买入成交。");return;}
+  modal("登记分红送转",'<form id="corporateForm"><div class="formgrid">'+
+    select("lot","买入批次",buys.map(t=>[t.id,name(t.code)+" "+date(t.day)+" "+t.qty+"股 @ "+fmt(t.price)+" · "+t.id]),entry?.lot || buys[0].id)+
+    input("day","除权除息日",date(entry?.day || today()),"date")+
+    input("shares","实际新增股数",entry?.shares ?? 0,"number",'min="0" step="1"')+
+    input("sellFrom","新增股份可卖日",date(entry?.sellFrom || today()),"date")+
+    input("cash","该批次税后现金红利 / 元",entry?.cash ?? 0,"number",'min="0" step=".01"')+
+    input("payDay","现金到账日",date(entry?.payDay || today()),"date")+
+    '</div><button class="primary">登记公司行为</button></form>');
+  $("corporateForm").onsubmit=e=>{
+    e.preventDefault();
+    try{
+      const f=new FormData(e.target), lot=buys.find(t=>t.id===f.get("lot"));
+      const day=k=>f.get(k).replaceAll("-","");
+      const a={id:entry?.id || safeid(),lot:lot.id,code:lot.code,day:day("day"),shares:+f.get("shares"),
+        cash:+f.get("cash"),sellFrom:day("sellFrom"),payDay:day("payDay")};
+      if(a.day>today())throw Error("除权日不能晚于当前复盘日。");
+      change(b=>{
+        const actions=b.corporateActions ||= [];
+        if(entry){
+          const i=actions.findIndex(x=>x.id===entry.id);
+          if(i<0 || JSON.stringify(actions[i])!==JSON.stringify(entry))throw Error("该记录已在其他页面更改，请重新打开。");
+          actions[i]=a;
+        }else actions.push(a);
+      });
+      memo.sim=null;memo.ledgerTab="actions";closeModal();render();
+    }catch(err){notify(err.message);}
+  };
 }
 function tradeForm(planId = "") {
   const p = book().plans.find((x) => x.id === planId),
@@ -3926,7 +3965,7 @@ function studyPage() {
         ) +
         input(
           "fee",
-          "单边费用 / 万分",
+          "单边佣金 / 万分",
           cfg.fee ?? 5,
           "number",
           'min="0" max="100" step=".1"',
@@ -4199,7 +4238,7 @@ function portfolioPage() {
         ) +
         input(
           "fee",
-          "单边费用 / 万分",
+          "单边佣金 / 万分",
           cfg.fee ?? 5,
           "number",
           'min="0" max="100" step=".1"',
@@ -4211,7 +4250,9 @@ function portfolioPage() {
           "number",
           'min="0" max="100" step=".1"',
         ) +
-        '</div><button class="primary">运行组合复盘</button></form><details><summary>预案顺序与现金分配</summary>' +
+        input("minFee","每笔最低佣金 / 元",cfg.minFee ?? 0,"number",'min="0" step=".01"')+
+        input("sellTax","卖出印花税 / 万分",cfg.sellTax ?? 0,"number",'min="0" step=".01"')+
+        '</div><label><input type="checkbox" name="includeRetro" value="1" '+(cfg.includeRetro?'checked':'')+'>纳入事后补录、练习和时点未核验的预案</label> <button class="primary">运行组合复盘</button></form><details><summary>预案顺序与现金分配</summary>' +
         '<p class="help">只使用已保存的「拟参与」预案。同日按优先级从高到低、再按证券代码和预案编号排序。允许开盘先处置旧仓，再为新机会分配现金。</p></details></section><div id="simResult"></div>';
   if (memo.sim && memo.sim.asof === today()) simResult();
   $("simForm").onsubmit = async (e) => {
@@ -4252,17 +4293,27 @@ async function runSim(p) {
     actual = [],
     prices = {};
   let peak = b.capital,
-    dd = 0;
+    dd = 0, actualPending=null, prior=[];
   for (let t = 0; t < days.length; t++) {
     const snap = D.ledger(b, days[t]);
-    let val = snap.cash,
+    for (const h of prior) {
+      const q=Market.quote(h.code,t);
+      if (!actualPending && D.actionBetween(prices[h.code],q)) {
+        const recorded=new Set((b.corporateActions || []).filter(a=>a.code===h.code && a.day>prices[h.code].day && a.day<=days[t]).map(a=>a.lot));
+        if(h.lots.some(l=>l.qty && !recorded.has(l.origin)))actualPending={day:days[t],code:h.code};
+      }
+    }
+    for(const h of prior)if(!snap.holdings.some(x=>x.code===h.code))delete prices[h.code];
+    prior=snap.holdings;
+    let val = snap.cash + snap.receivable,
       known = true;
     for (const h of snap.holdings) {
       const q = Market.quote(h.code, t);
-      if (q) prices[h.code] = q.c;
+      if (q) prices[h.code] = {...q,day:days[t]};
       if (!prices[h.code]) known = false;
-      else val += prices[h.code] * h.qty;
+      else val += prices[h.code].c * h.qty;
     }
+    known=known && !actualPending;
     actual.push(known ? val : null);
     if (known) {
       peak = Math.max(peak, val);
@@ -4270,7 +4321,7 @@ async function runSim(p) {
     }
   }
   memo.simCfg = p;
-  memo.sim = { ...sim, actual, actualDD: dd, asof: today(), plans, trades };
+  memo.sim = { ...sim, actual, actualDD: dd, actualPending, asof: today(), plans, trades };
   simResult();
 }
 function simResult() {
@@ -4288,7 +4339,7 @@ function simResult() {
             .sort()[0] || today()),
       ) - 1,
     ),
-    days = s.curve.slice(start).map((r) => r.day);
+    days = TCatalog.days.slice(start,memo.t+1);
   const attr = plans.map((p) => {
     const real = s.trades.filter((t) => t.plan === p.id),
       paper = s.events.filter((e) => e.id === p.id),
@@ -4322,16 +4373,17 @@ function simResult() {
     return [
       btn("planDetail", name(p.code), p.id, "link"),
       date(p.day),
-      esc(paper.map((x) => x.status).join(" → ") || "待下一交易日"),
+      esc(paper.map((x) => x.status).join(" → ") || (!memo.simCfg.includeRetro && D.planTiming(p,TCatalog.days)!=="事前预案" ? D.planTiming(p,TCatalog.days)+" · 已排除" : "待下一交易日")),
       real.length,
       esc(why.join(" → ") || "无已识别差异"),
     ];
   });
   $("simResult").innerHTML =
+    (s.pending ? '<p class="help">'+date(s.pending.day)+" "+esc(name(s.pending.code))+" 的除权口径待确认。模拟净值和回撤截至 "+date(cur.day)+"。</p>" : "") +
     '<div class="kpis">' +
     kpi("模拟收盘净值", money(cur.equity), "剩余现金 " + money(cur.cash)) +
     kpi("模拟最大回撤", signed(s.drawdown, "%"), "按每日收盘净值") +
-    kpi("实际最大回撤", signed(s.actualDD, "%"), "按已登记成交和日收盘估值") +
+    kpi("实际最大回撤", signed(s.actualDD, "%"), s.actualPending ? date(s.actualPending.day)+" "+name(s.actualPending.code)+" 公司行为待登记" : "按已登记成交和日收盘估值") +
     kpi(
       "最大行业占比",
       fmt(cur.largest * 100) + "%",
@@ -4345,7 +4397,7 @@ function simResult() {
           {
             name: "照预案模拟",
             color: "var(--blue)",
-            values: s.curve.slice(start).map((r) => r.equity),
+            values: days.map((_,i)=>s.curve[start+i]?.equity ?? null),
           },
           { name: "实际记录", color: "var(--gold)", values: s.actual.slice(start) },
         ],
@@ -4516,7 +4568,7 @@ function settings() {
       '</div><div id="syncStatus" class="help"></div><div id="lanLinks" class="help" hidden></div></div><div class="mini"><h3>本地账本</h3><p>个人账本和练习账本保存在当前浏览器 localStorage。固定使用同一浏览器和入口。更换浏览器、清理站点数据或由文件入口切换到本机地址前，先导出备份。</p><div class="actions">' +
       btn("backup", "导出完整备份") +
       btn("restore", "从备份恢复") +
-      '</div><p class="help">备份包含两套账本、成交、原始预案、笔记和实验设置。密钥只由本机行情更新程序读取。</p></div></div><h3 class="subhead">口径说明</h3><p class="help">量能口径逐股计算 EMA10(成交量，手) × 收盘价 × 100 并折合亿元。单日或连续两日涨跌幅之和严格高于 +6.5% 转多，低于 −4.5% 转空。活筹阈值为 +5.4% / −2.6%。白线为双重 EMA10，斜率比较三日前。确认 N 型使用收盘价左右各三日严格分形，连续同型保留更极端者，最近两对高低点同向才确认。该日线确认口径独立标记，不采用事后回画。</p><p class="help">账户均使用人民币。整手与 T+1 按普通沪深股票建模。停牌或缺日线、开盘触及价格限制时采用保守成交假设。实际账本按手工成交价和费用；组合收益以现金和未复权收盘市值计算，跨分红送转需另行核对。</p><div class="actions">' +
+      '</div><p class="help">备份包含两套账本、成交、原始预案、笔记和实验设置。密钥只由本机行情更新程序读取。</p></div></div><h3 class="subhead">口径说明</h3><p class="help">量能口径逐股计算 EMA10(成交量，手) × 收盘价 × 100 并折合亿元。单日或连续两日涨跌幅之和严格高于 +6.5% 转多，低于 −4.5% 转空。活筹阈值为 +5.4% / −2.6%。白线为双重 EMA10，斜率比较三日前。确认 N 型使用收盘价左右各三日严格分形，连续同型保留更极端者，最近两对高低点同向才确认。该日线确认口径独立标记，不采用事后回画。</p><p class="help">账户均使用人民币。整手与 T+1 按普通沪深股票建模。停牌或缺日线、开盘触及价格限制时采用保守成交假设。实际账本按交割单登记费用和公司行为。组合模拟在持仓跨除权时停止估值，等待核算。</p><div class="actions">' +
       btn("historySearch", "查完整个股库") +
       btn("course", "打开课程教材") +
       "</div>",
@@ -4588,7 +4640,7 @@ async function syncStatus(start) {
       : x.message;
     if (!x.running && x.verified && x.verified.version===x.version) {
       const v=x.verified;
-      out.textContent += "　已核验 "+date(v.first)+" 至 "+date(v.last)+"，"+v.days+" 个交易日，"+(v.counts?.["个股原价"] ?? 0).toLocaleString()+" 条个股日线。"+(v.partialDays ? "其中 "+v.partialDays+" 天存在源端字段缺数，保留空值。" : "");
+      out.textContent += "　两库已比对 "+date(v.first)+" 至 "+date(v.last)+"，"+v.days+" 个交易日，"+(v.counts?.["个股原价"] ?? 0).toLocaleString()+" 条个股日线。"+(v.securityCoverage ? "在籍覆盖通过 "+v.securityCoverage.verified+" 天，证据有限 "+v.securityCoverage.limited+" 天。" : "在籍覆盖待核验。")+(v.partialDays ? "其中 "+v.partialDays+" 天存在源端字段缺数，保留空值。" : "");
     }
     if (x.running) poll = setTimeout(() => syncStatus(false), 2500);
     if (x.version && x.version !== TCatalog.version && !x.running) {
@@ -4708,6 +4760,7 @@ async function example() {
         id,
         code,
         day: TCatalog.days[t],
+        timing:"exercise",
         action: "拟参与",
         reason: "练习：历史宽表入围，观察下一可成交开盘能否在预算内参与。",
         method: D.rules.wide,
@@ -4900,6 +4953,7 @@ async function act(key, val) {
     if (rotationPlotState) renderStockPanel(rotationPlotState);
     return;
   }
+  if(key==="corporate"){corporateForm(val);return;}
   if (key === "ledgerTab") {
     memo.ledgerTab = val;
     bookPage();
@@ -5027,7 +5081,7 @@ async function act(key, val) {
           .map((l) => [
             date(l.day),
             l.qty,
-            l.day < today() ? l.qty : 0,
+            (l.sellFrom ? l.sellFrom<=today() : l.day<today()) ? l.qty : 0,
             fmt(l.unit),
           ]),
       ),
@@ -5204,19 +5258,19 @@ async function act(key, val) {
         e.qty,
         e.price,
       ]),
-      ...s.curve.map((r, i) => [
+      ...s.actual.map((actual, i) => [
         "日结",
-        r.day,
+        TCatalog.days[i],
         "",
         "",
         "",
         "",
         "",
-        r.equity,
-        r.cash,
-        r.locked,
-        r.largest,
-        s.actual[i],
+        s.curve[i]?.equity,
+        s.curve[i]?.cash,
+        s.curve[i]?.locked,
+        s.curve[i]?.largest,
+        actual,
       ]),
     ]);
     return;
@@ -5255,10 +5309,11 @@ async function act(key, val) {
     modal(date(day)+" 数据覆盖","正在核对本机行情库…");
     try {
       const r=await reviewRequest("coverage",{day});
-      const fields=r["覆盖条数"];
+      const fields=r["覆盖条数"], coverage=r["证券覆盖核验"] || {};
       $("dialogBody").innerHTML='<table><thead><tr><th>字段</th><th>记录数</th></tr></thead><tbody>'+
-        Object.entries(fields).map(([label,n])=>'<tr><td>'+esc(label)+'</td><td>'+fmt(n,0)+'</td></tr>').join("")+
+        Object.entries({...fields,...r["与前一交易日比较"]}).map(([label,n])=>'<tr><td>'+esc(label)+'</td><td>'+fmt(n,0)+'</td></tr>').join("")+
         '</tbody></table><p class="help">'+(r["按日两库及市场走势缺口"].length?'两库或市场走势存在缺口。':'已核对市场日线、个股日线与市场走势。')+
+        (coverage.verified?'在籍证券已逐只核验。':coverage.limited?'名录、停牌记录或行情源覆盖有限。':coverage.pending?'有在籍证券缺日线，待补取。':'当日在籍覆盖尚未核验。')+
         (r["部分字段缺数日期"].length?'部分字段缺数。':'各项均覆盖当日行情。')+'</p>';
     } catch(e) { $("dialogBody").textContent=e.message; }
     return;
@@ -5480,9 +5535,11 @@ function showEvidence(state,i) {
     } catch { /* The snapshot still supplies its own published coverage. */ }
   },110);
 }
-function holdingCondition(plan,quote) {
+function holdingCondition(plan,quote,lot,ledger,day) {
   if(!plan)return "未关联预案";
   if(!D.number(quote?.c))return "缺当日收盘";
+  if((plan.evidence?.factor>0 && quote.factor>0 && plan.evidence.method===quote.method && quote.method!==2 && D.actionBetween(plan.evidence,quote)) ||
+    (ledger?.corporateActions || []).some(a=>a.lot===lot?.origin && a.day>plan.day && a.day<=day))return "除权后须复核原认错位";
   if(!(plan.stop>0))return "未设认错位";
   return quote.c<plan.stop?"收盘跌破认错位":"守住认错位";
 }
@@ -5498,7 +5555,7 @@ async function holdingReview(snap,day) {
       const q=Market.quote(h.code,t);
       for(const lot of h.lots.filter(l=>l.qty>0)) {
         const p=ledger.plans.find(x=>x.id===lot.plan && x.day<=day);
-        const condition=holdingCondition(p,q);
+        const condition=holdingCondition(p,q,lot,ledger,day);
         const lines=!D.number(q?.w)||!D.number(q?.y)?"双线缺数":q.w>q.y?"白＞黄":q.w<q.y?"白＜黄":"白＝黄";
         rows.push([esc(name(h.code))+" "+date(lot.day),lot.qty,
           p?btn("planDetail","原预案",p.id,"link"):"—",fmt(p?.stop),fmt(q?.c),condition+" · "+lines,

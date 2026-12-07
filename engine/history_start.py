@@ -51,6 +51,7 @@ def build():
                 stocks.execute("attach database ? as src",(prices,))
                 with stocks:
                     stocks.execute("insert into quote select * from src.quote where day between ? and ?",(FIRST,END))
+                    stocks.execute("insert into instrument select * from src.instrument where code in (select distinct code from main.quote)")
                     stocks.execute("insert into state(code,dirty) select distinct code,1 from quote")
                 history.calculate(stocks)
                 with m:aggregates(m,FIRST)

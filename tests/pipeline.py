@@ -138,6 +138,22 @@ class Checks(unittest.TestCase):
             start.assert_not_called()
             self.assertEqual(replies[-1][0],200)
 
+    def test_gets_do_not_take_writer_lock_or_fetch_prices(self):
+        with tempfile.TemporaryDirectory() as tmp,patch.object(server,"ROOT",Path(tmp)):
+            state=Path(tmp)/"state/tushare";state.mkdir(parents=True)
+            (state/"job-owner.json").write_text(json.dumps({"pid":os.getpid()}))
+            self.assertTrue(server.standard_status()["running"])
+            self.assertFalse((state/"job.lock").exists())
+        local=self.handler()
+        local.json_response=Mock()
+        local.path="/api/review/ranking?version=20261204-12345678&day=20261204&start=20261203"
+        with patch.object(server,"current",return_value="20261204-12345678"),patch.object(server.relative_returns,"rankings") as rankings:
+            local.do_GET()
+            self.assertFalse(rankings.call_args.kwargs["refresh"])
+            local.headers.update({"Origin":server.ORIGIN,"X-Workbench":"eod"})
+            local.do_POST()
+            self.assertTrue(rankings.call_args.kwargs["refresh"])
+
     def test_boundaries(self):
         self.assertEqual(rules.b1_flags(14,[True]*10,22,20,110),rules.WIDE|rules.STRICT)
         self.assertEqual(rules.b1_flags(15,[True]*10,22,20,110),0)

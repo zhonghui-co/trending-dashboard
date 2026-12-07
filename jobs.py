@@ -11,9 +11,9 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT/"engine"))
 import history
+import security_codes
 import history_access as access
 import factor_repair
-import publish
 import sync
 from store import STATE,ashare,day_cn
 import direct
@@ -29,12 +29,12 @@ def refresh_coverage():
     os.replace(tmp,path)
 
 def publish_if_changed():
-    if not (ROOT/"data"/"current.js").is_file() or not (STATE/"market.sqlite").is_file():return
+    if not (STATE/"market.sqlite").is_file():return
     with (STATE/"sync.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
-        with contextlib.closing(access.read_db()) as c,contextlib.closing(sync.connect()) as market:
-            epoch=history.info(c,"calculation_epoch")
-            if epoch and epoch!=sync.meta(market,"history_epoch"):publish.publish(market)
+        with history.writer() as stocks,contextlib.closing(sync.connect()) as market:
+            security_codes.migrate(market,stocks)
+            direct.publish_pending(market,stocks)
 
 def maintain_backlog(c,provider,end,options,batch):
     errors=[]
@@ -56,6 +56,10 @@ def run(a):
     limit=day_cn();end=(limit.date()-dt.timedelta(days=int(limit.hour<18))).strftime("%Y%m%d")
     if a.end:
         dt.datetime.strptime(a.end,"%Y%m%d");end=min(end,a.end)
+    if a.action=="snapshots":
+        import release_retention
+        release_retention.prune(a.keep,a.account_backup,a.apply)
+        return
     if a.action=="prepare":
         import bootstrap
         bootstrap.run(end)
@@ -102,10 +106,13 @@ def run(a):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action",choices=["prepare","scheduled","daily","backfill","factors","calculate","init","full","export","gaps","status","audit"])
+    p.add_argument("action",choices=["prepare","scheduled","daily","backfill","factors","calculate","init","full","export","gaps","status","audit","snapshots"])
     p.add_argument("--end",help="YYYYMMDD，收盘基准");p.add_argument("--code");p.add_argument("--basis",choices=("qfq",),default="qfq",help="个股日线按截至日向前复权")
     p.add_argument("--batch",type=int,help="每批最多核对的因子证券数、历史证券年度数");p.add_argument("--start",help="起始交易日期 YYYYMMDD")
     p.add_argument("--force",action="store_true",help="重拉指定范围，核对历史更正")
+    p.add_argument("--keep",type=int,default=3,help="清理时保留最近几份快照")
+    p.add_argument("--account-backup",type=Path,action="append",default=[],help="保护该浏览器个人与练习预案引用的版本，可重复")
+    p.add_argument("--apply",action="store_true",help="执行快照清理，默认仅列出")
     a=p.parse_args()
     if a.batch is not None and a.batch<1:p.error("--batch must be positive")
     if a.start:dt.datetime.strptime(a.start,"%Y%m%d")
@@ -116,6 +123,8 @@ def main():
     with (STATE/"job.lock").open("a") as lock:
         try:fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:print("任务重叠，保留正在运行的作业。",file=sys.stderr);return 75
+        marker=STATE/"job-owner.json"
+        tmp=marker.with_suffix(".tmp");tmp.write_text(json.dumps({"pid":os.getpid()}));os.replace(tmp,marker)
         report={"started":day_cn().isoformat(),"action":a.action}
         try:
             run(a);report["ok"]=True;return 0
@@ -127,4 +136,5 @@ def main():
             report["finished"]=day_cn().isoformat()
             tmp=STATE/"job-result.tmp";tmp.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf8")
             os.replace(tmp,STATE/"job-result.json")
+            marker.unlink(missing_ok=True)
 if __name__=="__main__":sys.exit(main())

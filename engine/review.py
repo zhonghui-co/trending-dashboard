@@ -3,7 +3,6 @@ import contextlib
 import datetime as dt
 import json
 import sqlite3
-from security_codes import VERSION
 from store import DB, STATE
 
 @contextlib.contextmanager
@@ -64,16 +63,17 @@ def cache_db():
     db.execute("create table if not exists candidates(rule text,day text,col integer,start text,body text,primary key(rule,day,col,start))")
     return db
 
-def capture(db,c,day,col,anchors):
+def capture(db,c,day,col,anchors,write=True):
     start=anchors.get(day)
-    key=("白黄线全段-B1课程-v1/"+VERSION,day,col,start or "")
-    row=db.execute("select body from candidates where rule=? and day=? and col=? and start=?",key).fetchone()
+    # Share-history repairs preserve the original frozen B1 candidate evidence.
+    key=("白黄线全段-B1课程-v1/SZ-code-change-2",day,col,start or "")
+    row=db is not None and db.execute("select body from candidates where rule=? and day=? and col=? and start=?",key).fetchone()
     if row:return json.loads(row[0])
     data=turn(c,day,col,day,anchors)
     warm,first=c.execute("select count(*),min(day) from series where id='ALL' and day<?",(start or day,)).fetchone()
     data["dataStart"]=first
     data["source"]="TuShare"
-    data["frozen"]=bool(start and warm>=114)
+    data["frozen"]=bool(write and start and warm>=114)
     if data["frozen"]:
         data["frozenAt"]=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
         with db:db.execute("insert or ignore into candidates values(?,?,?,?,?)",(*key,json.dumps(data,ensure_ascii=False)))
@@ -87,8 +87,14 @@ def freeze_known():
                 if start:capture(db,c,day,col,anchors)
 
 def frozen_turn(day,col,asof,version):
-    with contextlib.closing(cache_db()) as db,reader() as c:
-        data=capture(db,c,day,col,transitions(c,col))
+    path=STATE/"reviews.sqlite"
+    with contextlib.ExitStack() as stack:
+        c=stack.enter_context(reader())
+        db=None
+        if path.is_file():
+            db=stack.enter_context(contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)))
+            if not db.execute("select 1 from sqlite_master where name='candidates'").fetchone():db=None
+        data=capture(db,c,day,col,transitions(c,col),write=False)
         after=c.execute("select day from series where id='ALL' and day>? and day<=? order by day limit 3",(day,asof)).fetchall()
         data["check"]=after[-1][0] if len(after)==3 else None
         data["follow"]=follow(c,data["rows"],day,data["check"])
@@ -97,9 +103,10 @@ def frozen_turn(day,col,asof,version):
 def breadth(c,sector,day):
     dates=c.execute("select day from series where id='ALL' and day<=? order by day desc limit 6",(day,)).fetchall()
     def group(d):
-        return c.execute("""select m.code,s.name,b.c,b.prev,k.white,k.yellow,b.flow,b.cap from
+        return c.execute("""select m.code,s.name,b.c,case when i.listed=b.day and not exists(select 1 from prices.quote q where q.code=b.code and q.day<b.day) then null else b.prev end,k.white,k.yellow,b.flow,b.cap from
             (select distinct code from member where sector=? and begin<=? and end>?) m join stock s using(code)
             left join bar b on b.code=m.code and b.day=?
+            left join prices.instrument i on i.code=m.code
             left join prices.metric k on k.code=m.code and k.day=? order by m.code""",(sector,d,d,d,d)).fetchall()
     def counts(rows):
         lines=[r for r in rows if r[4] is not None and r[5] is not None]

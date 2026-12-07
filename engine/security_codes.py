@@ -1,7 +1,7 @@
 """Exchange-confirmed code changes. Aggregates count one economic security per day."""
 import math
 
-VERSION = "SZ-code-change-2"
+VERSION = "SZ-code-change-3"
 # 深交所上市公司公告 2025-028 (2025-02-15). Same shareholders and share count.
 CHANGES = {
     "000022.SZ": ("001872.SZ", "20181226", "深赤湾A"),
@@ -68,10 +68,11 @@ def migrate(market,stocks):
         # Stock migration commits before the market marker, so an interruption is replayable.
         with stocks:
             dates=merge_stored(stocks,"quote",former,code,effective)
-            if dates:
+            share_dates=merge_stored(stocks,"shares",former,code,effective)
+            if dates or share_dates:
                 stocks.execute("insert into state(code,dirty) values(?,1) on conflict(code) do update set dirty=1",(code,))
                 stocks.execute("delete from metric where code=?",(former,))
-            for table in ("state","instrument","checkpoint","issue","shares"):
+            for table in ("state","instrument","checkpoint","issue"):
                 stocks.execute("delete from "+table+" where code=?",(former,))
         with market:
             dates=merge_stored(market,"bar",former,code,effective)
@@ -83,8 +84,12 @@ def migrate(market,stocks):
             market.execute("insert or ignore into member select ?,sector,begin,end from member where code=?",(code,former))
             for table in ("member","stock","universe"):
                 market.execute("delete from "+table+" where code=?",(former,))
+            if dates or share_dates:
+                first=min(dates+share_dates)
+                put(market,"dirty_from",min(first,meta(market,"dirty_from") or first))
             if dates:
-                put(market,"dirty_from",min(dates[0],meta(market,"dirty_from") or dates[0]))
                 market.executemany("""update availability set flow_status=case when
                     (select count(*)=count(flow) from bar where day=?) then '已返回' when day<'20100101' then '接口起始日前' else '资金待更新' end where day=?""",[(d,d) for d in dates])
-    with market:put(market,"code_identity",VERSION)
+    with market:
+        put(market,"code_identity",VERSION)
+        put(market,"snapshot_dirty",True)

@@ -586,7 +586,7 @@ test("固定历史样本、页面生成、预案留存、研究和组合贯通",
   assert.equal(evaluate("store.personal.plans.length"), 0);
   await evaluate('act("tab","portfolio")');
   await evaluate(
-    "runSim({cash:30000,risk:1,single:50,industry:100,maxHold:2,fee:5,slip:2,hold:5})",
+    "runSim({includeRetro:1,cash:30000,risk:1,single:50,industry:100,maxHold:2,fee:5,slip:2,hold:5})",
   );
   assert.ok(evaluate("memo.sim.events.length") >= 3);
   assert.match(element("simResult").innerHTML, /执行归因/);

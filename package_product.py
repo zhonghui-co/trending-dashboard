@@ -19,7 +19,7 @@ PRODUCT="知行盘后工作台"
 REVISION=re.compile(r"[0-9]{8}-[0-9a-f]{8}")
 
 def application_files():
-    names=["README.md","index.html","jobs.py","server.py","package_product.py","start.sh","start.cmd",
+    names=["LICENSE","README.md","index.html","jobs.py","server.py","package_product.py","start.sh","start.cmd",
            "启动工作台.command","启用盘后定时任务.command","补齐全部个股历史.command"]
     files=[ROOT/n for n in names]
     for pattern in ("assets/*.js","assets/*.css","engine/*.py","scheduler/*.py","tests/*.py","tests/*.cjs","runtime/manifest.tsv"):
@@ -36,7 +36,7 @@ def releases():
         f=directory/"catalog.js"
         if not f.is_file():continue
         catalog=json.loads(f.read_text(encoding="utf8").split("=",1)[1].strip().rstrip(";"))
-        if catalog.get("source")!="TuShare" or catalog.get("identityVersion") not in ("SZ-code-change-1",IDENTITY_VERSION):continue
+        if catalog.get("source")!="TuShare" or catalog.get("identityVersion") not in ("SZ-code-change-1","SZ-code-change-2",IDENTITY_VERSION):continue
         parts={row[2] for row in catalog["stocks"]}
         if catalog.get("nameHistoryPart"):parts.add(catalog["nameHistoryPart"])
         for years in (catalog.get("chartHistory") or {}).get("pages",{}).values():
@@ -56,7 +56,7 @@ def backup(source,dest):
         src.backup(dst,pages=8192)
         dst.execute("pragma journal_mode=delete")
 
-def build(output,empty=False,source=False):
+def build(output,empty=True,source=False):
     state=ROOT/"state/tushare"
     state.mkdir(parents=True,exist_ok=True)
     prefix="trending-trade" if source else PRODUCT
@@ -103,6 +103,6 @@ def build(output,empty=False,source=False):
 
 if __name__=="__main__":
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--source",action="store_true");p.add_argument("--empty",action="store_true");p.add_argument("--output",type=Path)
+    m=p.add_mutually_exclusive_group();m.add_argument("--source",action="store_true");m.add_argument("--empty",action="store_true");m.add_argument("--with-data",action="store_true",help="个人迁移备份，含行情库和冻结快照");p.add_argument("--output",type=Path)
     a=p.parse_args()
-    print(build(a.output or ROOT.parent/(PRODUCT+("源码" if a.source else "空库版" if a.empty else "便携版")+".zip"),a.empty,a.source))
+    print(build(a.output or ROOT.parent/(PRODUCT+("源码" if a.source else "个人迁移备份" if a.with_data else "空库版")+".zip"),not a.with_data,a.source))

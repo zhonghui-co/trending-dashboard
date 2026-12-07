@@ -45,12 +45,19 @@ def fetch_date(api,day):
     finally:
         with lock:pending.discard((api,day))
 
-def index_closes(start,end):
+def index_closes(start,end,sectors=(),refresh=True):
     days=(start,end)
-    with cache() as c:
-        by_day={d:dict(c.execute("select code,close from price where day=?",(d,))) for d in days}
-        checked={(a,d) for a,d,seen in c.execute("select api,day,seen from checked where day in (?,?)",days)
-                 if time.time()-seen<86400 or any(k==MARKET if a=="index_daily" else k.endswith(".SI") for k in by_day[d])}
+    path=store.STATE/"benchmarks.sqlite"
+    by_day={d:{} for d in days}
+    checked=set()
+    if path.exists():
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri()+"?mode=ro",uri=True)) as c:
+            if c.execute("select count(*) from sqlite_master where name in ('price','checked')").fetchone()[0]==2:
+                by_day={d:dict(c.execute("select code,close from price where day=?",(d,))) for d in days}
+                for api,d,seen in c.execute("select api,day,seen from checked where day in (?,?)",days):
+                    complete=MARKET in by_day[d] if api=="index_daily" else bool(sectors) and set(sectors)<=by_day[d].keys()
+                    if complete or time.time()-seen<86400:checked.add((api,d))
+    if not refresh:return by_day,False,[]
     with lock:
         tasks={(api,d) for api in ("index_daily","sw_daily") for d in days if (api,d) not in checked}
         for api,d in tasks-pending:
@@ -75,6 +82,8 @@ def local_returns(version,start,end):
                 select distinct m.sector,b.day,b.code,b.c/b.prev as ratio
                 from bar b indexed by bar_day cross join member m
                 where b.day>? and b.day<=? and b.c>0 and b.prev>0
+                and not exists(select 1 from prices.instrument i where i.code=b.code and i.listed=b.day
+                    and not exists(select 1 from prices.quote q where q.code=b.code and q.day<b.day))
                 and m.code=b.code and m.begin<=b.day and m.end>b.day)
             group by sector,day order by sector,day""",(start,end))
         chain={}
@@ -84,9 +93,9 @@ def local_returns(version,start,end):
         equal={s:100*(v-1) for s,(n,v) in chain.items() if n==count-1}
         return stocks,equal
 
-def rankings(version,start,end):
+def rankings(version,start,end,refresh=False):
     stocks,equal=local_returns(version,start,end)
-    prices,waiting,errors=index_closes(start,end)
+    prices,waiting,errors=index_closes(start,end,equal.keys(),refresh)
     first,last=prices[start],prices[end]
     official={k:100*(last[k]/v-1) for k,v in first.items() if k in last}
     market=official.pop(MARKET,None)

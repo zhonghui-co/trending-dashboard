@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS turnover(code TEXT,day TEXT,rate REAL,PRIMARY KEY(cod
 CREATE TABLE IF NOT EXISTS candles(id TEXT,day TEXT,ao REAL,ah REAL,al REAL,bo REAL,bh REAL,bl REAL,PRIMARY KEY(id,day)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS series(id TEXT,day TEXT,a REAL,b REAL,PRIMARY KEY(id,day)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT);
+CREATE TABLE IF NOT EXISTS quote_coverage(day TEXT PRIMARY KEY,expected INTEGER,quoted INTEGER,suspended INTEGER,missing INTEGER,status TEXT,examples TEXT,checked_on TEXT);
 CREATE TABLE IF NOT EXISTS availability(day TEXT PRIMARY KEY,source TEXT,flow_status TEXT);
 """
 def connect(path=DB):
@@ -28,6 +29,8 @@ def connect(path=DB):
     c.execute("pragma journal_mode=WAL")
     c.execute("pragma synchronous=NORMAL")
     c.executescript(SCHEMA)
+    if "checked_on" not in {r[1] for r in c.execute("pragma table_info(quote_coverage)")}:
+        with c:c.execute("alter table quote_coverage add column checked_on text")
     return c
 
 def meta(c,key,default=None):

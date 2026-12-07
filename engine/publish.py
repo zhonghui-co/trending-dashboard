@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import shutil
+import re
 import struct
 import time
 import uuid
@@ -24,6 +25,14 @@ def integer(v,scale=1):
     return MISS if v is None else max(MISS+1,min(2147483647,round(v*scale)))
 def js(path,prefix,obj):
     path.write_text(prefix+json.dumps(obj,ensure_ascii=False,separators=(",",":"),allow_nan=False)+";\n",encoding="utf8")
+
+def current_version():
+    try:return json.loads((ROOT/"data/current.js").read_text().split("=",1)[1].strip().rstrip(";"))
+    except (OSError,ValueError,IndexError):return None
+
+def is_current(db,epoch):
+    version=current_version()
+    return bool(version and version==meta(db,"published_version") and epoch==meta(db,"history_epoch"))
 
 def publish(db=None, *, history_path=None, activate=True):
     c=db or connect()
@@ -46,11 +55,14 @@ def publish(db=None, *, history_path=None, activate=True):
         if s in sectors: bycode[code].append([s,b,e])
     names=list(c.execute("select code,name from stock order by code"))
     rev=full[-1]+"-"+uuid.uuid4().hex[:8]; dest=ROOT/"data"/"releases"/rev
+    pointer=ROOT/"data/current.js"
     dest.mkdir(parents=True); stocks=[]; chunk={}; scans=[[] for _ in days]
+    epoch=hc.execute("select value from info where key='calculation_epoch'").fetchone() if hc else None
+    listed=dict(hc.execute("select i.code,i.listed from instrument i where listed is not null and not exists(select 1 from quote q where q.code=i.code and q.day<i.listed)")) if hc else {}
     try:
         for idx,(code,name) in enumerate(names):
             memberships=bycode[code]; batch=idx//64
-            stocks.append([code,name,batch,memberships])
+            stocks.append([code,name,batch,memberships,listed.get(code)])
             rows=list(c.execute("select day,o,h,l,c,vol,factor,prev,cap,free,flow,up,down from bar where code=? and day>=? order by day",(code,full[max(0,len(full)-550)])))
             official={}
             if hc:
@@ -80,7 +92,7 @@ def publish(db=None, *, history_path=None, activate=True):
                 active={s for s,b,e in memberships if b<=day<e}
                 for s in active|{"ALL"}:
                     box=measures[s][t]; box[3]+=1
-                    if change is not None:
+                    if change is not None and listed.get(code)!=day:
                         box[4]+=int(change>0.00001);box[6]+=change;box[7]+=1
                     if flow is not None: box[2]=(box[2] or 0)+flow;box[5]+=1
                 if flag&~128: scans[t].extend([idx,flag])
@@ -108,21 +120,25 @@ def publish(db=None, *, history_path=None, activate=True):
         js(dest/"scanner.js","window.TScans=",scans)
         chart_history=publish_prefix(c,dest,days[0],sectors,(len(stocks)+63)//64)
         dated_names=stock_names.supplement(dest,days,names,meta(c,"security_names",{}))
-        js(dest/"catalog.js","window.TCatalog=",{"nameHistoryPart":stock_names.PART if dated_names else None,"identityVersion":meta(c,"code_identity"),"codeChanges":security_codes.CHANGES,"lineFlag":True,"source":meta(c,"source"),"chartHistory":chart_history,"stride":29,"days":days,"stocks":stocks,"sectors":sectors,"version":rev,"rule":RULE_VERSION,"membersDate":meta(c,"members_asof"),"seedEnd":meta(c,"seed_end"),"origin":dict(c.execute("select day,source from availability where day>=?",(days[0],))),"flowStatus":dict(c.execute("select day,flow_status from availability where day>=?",(days[0],)))})
-        snapshot_integrity.record(dest)
-        # End the consistent read before writing metadata. WAL cannot upgrade a stale reader.
+        js(dest/"catalog.js","window.TCatalog=",{"historyEpoch":epoch[0] if epoch else None,"sampleRule":"close-to-close-v2","nameHistoryPart":stock_names.PART if dated_names else None,"identityVersion":meta(c,"code_identity"),"codeChanges":security_codes.CHANGES,"lineFlag":True,"source":meta(c,"source"),"chartHistory":chart_history,"stride":29,"days":days,"stocks":stocks,"sectors":sectors,"version":rev,"rule":RULE_VERSION,"membersDate":meta(c,"members_asof"),"seedEnd":meta(c,"seed_end"),"origin":dict(c.execute("select day,source from availability where day>=?",(days[0],))),"flowStatus":dict(c.execute("select day,flow_status from availability where day>=?",(days[0],)))})
+        old=current_version()
+        previous=dest.parent/old if isinstance(old,str) and re.fullmatch(r"[0-9]{8}-[0-9a-f]{8}",old) else None
+        snapshot_integrity.record(dest,previous)
         c.commit()
-        if hc:
-            row=hc.execute("select value from info where key='calculation_epoch'").fetchone()
-            with c:put(c,"history_epoch",row[0] if row else None)
-        # Only expose the release once every fallible database operation has committed.
         if activate:
             temp=ROOT/"data"/("."+rev+".js")
             js(temp,"window.TRelease=",rev)
-            os.replace(str(temp),str(ROOT/"data"/"current.js"))
+            with c:
+                # These writes are invisible until after the filesystem switch.
+                put(c,"history_epoch",epoch[0] if epoch else None)
+                put(c,"published_version",rev)
+                put(c,"snapshot_dirty",False)
+                os.replace(temp,pointer)
     except BaseException:
         c.rollback()
-        shutil.rmtree(dest,ignore_errors=True)
+        (ROOT/"data"/("."+rev+".js")).unlink(missing_ok=True)
+        if current_version()!=rev:
+            shutil.rmtree(dest,ignore_errors=True)
         raise
     finally:
         if hc:hc.close()

@@ -27,7 +27,7 @@ case "$1" in
 esac
 """
 
-def config():
+def config(require_token=True):
     c=json.loads((ROOT/"project.json").read_text(encoding="utf8"))
     ssh=c["ssh"]
     host=ssh["host"]
@@ -38,8 +38,8 @@ def config():
     folder=PurePosixPath(c["remoteDir"])
     if not folder.is_absolute() or len(folder.parts)<3 or ".." in folder.parts or any(ord(x)<32 for x in str(folder)):
         raise ValueError("请为 remoteDir 填写独立的绝对项目目录。")
-    token=c["tushareKey"]
-    if not isinstance(token,str) or not 1<=len(token)<=256 or any(not 33<=ord(x)<=126 for x in token):
+    token=c.get("tushareKey") if require_token else None
+    if require_token and (not isinstance(token,str) or not 1<=len(token)<=256 or any(not 33<=ord(x)<=126 for x in token)):
         raise ValueError("TuShare 密钥格式无效。")
     return host,port,user,str(folder),ssh.get("password",""),token
 
@@ -126,12 +126,18 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--open",action="store_true",help="成功后打开浏览器")
     p.add_argument("--empty",action="store_true",help="首次只传应用，由树莓派拉取行情")
+    p.add_argument("--stop",action="store_true",help="停止已部署的工作台和行情任务，关闭自动启动")
     args=p.parse_args()
-    host,port,user,folder,password,token=config()
+    if args.stop and (args.open or args.empty):p.error("--stop 须单独使用")
+    host,port,user,folder,password,token=config(require_token=not args.stop)
     print(f"连接 {user}@{host}:{port} → {folder}",flush=True)
     with tempfile.TemporaryDirectory(prefix="pi-",dir="/tmp") as path:
         tmp=Path(path)
         with connection(host,port,user,password,tmp) as remote:
+            if args.stop:
+                with (ROOT/"scheduler/pi_stop.py").open("rb") as source:
+                    remote(shlex.join(["sh",folder+"/start.sh","-"]),stdin=source)
+                return
             runtime,state=remote(shell(PROBE,folder),stdout=subprocess.PIPE,text=True).stdout.strip().splitlines()
             files=payload(None if runtime=="system" else runtime,state=="fresh" and not args.empty)
             size=sum(f.stat().st_size for f in files)
@@ -163,5 +169,5 @@ def main():
 
 if __name__=="__main__":
     try:main()
-    except subprocess.CalledProcessError as exc:sys.exit("SSH 或远端部署步骤失败，退出码 "+str(exc.returncode)+"。请查看上方信息。")
+    except subprocess.CalledProcessError as exc:sys.exit("SSH 或树莓派操作失败，退出码 "+str(exc.returncode)+"。请查看上方信息。")
     except (OSError,ValueError,KeyError,RuntimeError) as exc:sys.exit(str(exc))

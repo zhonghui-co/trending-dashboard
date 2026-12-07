@@ -11,12 +11,14 @@ from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT/"engine"))
 import history
+import pi_window
 import security_codes
 import history_access as access
 import factor_repair
 import sync
 from store import STATE,ashare,day_cn
 import direct
+import job_progress
 from security_codes import canonical
 
 import filelock as fcntl
@@ -53,14 +55,16 @@ def maintain_backlog(c,provider,end,options,batch):
         raise sync.ProviderError("；".join(errors))
 
 def run(a):
-    limit=day_cn();end=(limit.date()-dt.timedelta(days=int(limit.hour<18))).strftime("%Y%m%d")
+    limit=day_cn();end=pi_window.session_date(limit,pi_window.enabled()).strftime("%Y%m%d")
     if a.end:
         dt.datetime.strptime(a.end,"%Y%m%d");end=min(end,a.end)
     if a.action=="snapshots":
         import release_retention
         release_retention.prune(a.keep,a.account_backup,a.apply)
         return
-    if a.action=="prepare":
+    complete_full=a.action=="full" and not (a.start or a.end or a.batch or a.force)
+    if a.action=="prepare" or complete_full:
+        if complete_full:sync.Provider()  # An explicit full download requires credentials.
         import bootstrap
         bootstrap.run(end)
         refresh_coverage()
@@ -81,6 +85,10 @@ def run(a):
         return
     if a.action in ("init","full","daily","scheduled"):
         action=a.action
+        if action=="scheduled" and pi_window.enabled():
+            import pi_close
+            pi_close.run(limit)
+            return
         if action=="scheduled":
             marker=STATE/"schedule-success.txt"
             if marker.exists() and marker.read_text().strip()==end:
@@ -95,6 +103,10 @@ def run(a):
         return
     try:
         with history.writer() as c:
+            cutoff=pi_window.floor()
+            if cutoff:
+                with contextlib.closing(sync.connect()) as market:pi_window.trim(market,c,cutoff)
+                pi_window.check_space()
             if a.action=="calculate":history.calculate(c,a.code)
             elif a.action=="factors":
                 try:factor_repair.repair(c,sync.Provider(),end,a.code,a.batch,a.force)
@@ -127,6 +139,8 @@ def main():
         tmp=marker.with_suffix(".tmp");tmp.write_text(json.dumps({"pid":os.getpid()}));os.replace(tmp,marker)
         report={"started":day_cn().isoformat(),"action":a.action}
         try:
+            job_progress.path=STATE/"progress.json"
+            job_progress.report("检查任务",action=a.action)
             run(a);report["ok"]=True;return 0
         except sync.TransientProviderError as e:
             report.update(ok=False,error=str(e),retryable=True);print(str(e),file=sys.stderr);return 69
@@ -136,5 +150,6 @@ def main():
             report["finished"]=day_cn().isoformat()
             tmp=STATE/"job-result.tmp";tmp.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding="utf8")
             os.replace(tmp,STATE/"job-result.json")
+            job_progress.path=None
             marker.unlink(missing_ok=True)
 if __name__=="__main__":sys.exit(main())

@@ -31,6 +31,7 @@ from history import summary as history_summary
 import review
 import relative_returns
 import history_start
+import pi_window
 import data_audit
 import lan
 from security_codes import lookup
@@ -82,8 +83,12 @@ def standard_status():
         if result["running"] and progress.exists():
             try:
                 state=json.loads(progress.read_text(encoding="utf8"))
-                result["progress"]=state
-                result["message"]+=" 已保存 %d/%d 个交易日。"%(state["completed"],state["expected"])
+                owner=json.loads((directory/"job-owner.json").read_text(encoding="utf8"))
+                if owner.get("pid")==state.get("pid") and state.get("stage"):
+                    result["progress"]=state
+                    result["message"]=state["stage"]
+                    if state.get("expected"):
+                        result["message"]+=" %d/%d %s"%(state["completed"],state["expected"],state.get("unit",""))
             except (OSError,ValueError,KeyError):pass
         if job.exists() and not result["running"]:
             try:
@@ -183,17 +188,27 @@ class App(BaseHTTPRequestHandler):
         return self.client_address[0]==HOST and self.connection.getsockname()[0]==HOST
     def host_ok(self):
         address,port=self.connection.getsockname()[:2]
-        host=self.headers.get("Host")
+        host=(self.headers.get("Host") or "").lower()
+        if port==pi_window.PORT and host==f"{pi_window.LAN_NAME}:{port}" and pi_window.enabled():
+            return LAN_ENABLED and lan.private_address(address) and lan.private_address(self.client_address[0])
         if host!=f"{address}:{port}" and not (port==80 and host==address):
             return False
         return self.local_admin() or (LAN_ENABLED and lan.private_address(address)
                                       and lan.private_address(self.client_address[0]))
     def view_status(self):
         state=standard_status()
+        state["historyFloor"]=pi_window.floor()
+        if state["historyFloor"]:
+            state["piClose"]={"time":"16:30"}
+            try:
+                latest=json.loads((ROOT/"state/tushare/pi-close.json").read_text(encoding="utf8"))
+                state["piClose"].update({k:latest[k] for k in ("day","status","missing","started","finished") if k in latest})
+            except (OSError,ValueError):pass
         if self.local_admin():
             return dict(state,lanEnabled=LAN_ENABLED,lanUrls=LAN_URLS)
         public={key:state[key] for key in ("app","version","apiVersion","running","relativeRanking")}
-        public.update(lanEnabled=True,message="主机正在准备行情。" if state["running"] else
+        if "piClose" in state:public["piClose"]=state["piClose"]
+        public.update(lanEnabled=True,historyFloor=state["historyFloor"],message="主机正在准备行情。" if state["running"] else
                       "主机行情已就绪。" if state["version"] else "等待主机完成行情初始化。")
         return public
     def serve(self,head=False,refresh=False):
@@ -223,7 +238,7 @@ class App(BaseHTTPRequestHandler):
             try:
                 if path.endswith("/ranking"):
                     start=param("start")
-                    if not re.fullmatch(r"[0-9]{8}",start) or not "19901219"<=start<day:
+                    if not re.fullmatch(r"[0-9]{8}",start) or not (pi_window.floor() or "19901219")<=start<day:
                         return self.json_response({"error":"比较区间无效"},400)
                     data=relative_returns.rankings(version,start,day,refresh=refresh)
                 elif path.endswith("/coverage"):
@@ -271,6 +286,8 @@ class App(BaseHTTPRequestHandler):
         if path=="/data/current.js" and not file.exists():
             return self.send_bytes(200,b"window.TRelease=null;\n","application/javascript; charset=utf-8",head)
         if ROOT not in file.parents or not file.is_file(): return self.json_response({"error":"not found"},404,head)
+        if file.name=="catalog.js" and pi_window.enabled() and not pi_window.observe(file.parent):
+            return self.json_response({"error":"not found"},404,head)
         self.send_bytes(200,file.read_bytes(),(mimetypes.guess_type(file.name)[0] or "application/octet-stream")+"; charset=utf-8",head)
     def do_GET(self): self.serve()
     def do_HEAD(self): self.serve(True)
@@ -306,10 +323,11 @@ class App(BaseHTTPRequestHandler):
                 if not release:return self.json_response({"error":"请先初始化最近行情。"},409)
                 catalog=json.loads((ROOT/"data/releases"/release/"catalog.js").read_text(encoding="utf8").split("=",1)[1].strip().rstrip(";"))
                 first=((catalog.get("chartHistory") or {}).get("days") or catalog["days"])[0]
-                if first<=history_start.FIRST:return self.json_response(standard_status())
+                floor=max(pi_window.floor() or history_start.FIRST,catalog.get("historyFloor") or history_start.FIRST)
+                if first<=floor:return self.json_response(standard_status())
                 year=int(first[:4])-3
                 month=int(first[4:6]);day=min(int(first[6:]),calendar.monthrange(year,month)[1])
-                start=max(history_start.FIRST,f"{year:04}{month:02}{day:02}")
+                start=max(floor,f"{year:04}{month:02}{day:02}")
                 start_update("init",("--start",start,"--end",first))
                 return self.json_response(standard_status(),202)
             except (OSError,ValueError,KeyError):
@@ -324,9 +342,15 @@ def main():
     args=p.parse_args()
     LAN_ENABLED=not args.local_only
     addresses=lan.addresses() if LAN_ENABLED else []
-    for port in range(args.port,args.port+8):
+    pi=pi_window.enabled()
+    if pi and (ROOT/"state/pi-import-pending.json").is_file():
+        import pi_transfer
+        pi_transfer.recover(ROOT)
+    if pi and args.port!=pi_window.PORT:p.error("树莓派工作台使用端口 8765。")
+    for port in ((pi_window.PORT,) if pi else range(args.port,args.port+8)):
         PORT=port;ORIGIN="http://%s%s"%(HOST,":"+str(PORT) if PORT!=80 else "")
         LAN_URLS=[f"http://{ip}:{PORT}/" for ip in addresses]
+        if pi and LAN_ENABLED:LAN_URLS.insert(0,f"http://{pi_window.LAN_NAME}:{PORT}/")
         try:
             http=ThreadingHTTPServer(("0.0.0.0" if LAN_ENABLED else HOST,PORT),App);break
         except OSError as exc:
@@ -346,12 +370,18 @@ def main():
                 for url in LAN_URLS:print("局域网访问　"+url)
                 if args.open:webbrowser.open(ORIGIN+"/")
                 return
-    else:raise SystemExit("本机工作台端口已被占用，请通过 --port 指定端口。")
+    else:raise SystemExit("树莓派的 8765 端口已被占用。" if pi else "本机工作台端口已被占用，请通过 --port 指定端口。")
     print("本机工作台　"+ORIGIN+"/")
     for url in LAN_URLS:print("局域网访问　"+url)
     if LAN_ENABLED and not LAN_URLS:print("未检测到局域网 IPv4 地址。连接 Wi-Fi 或网线后重新启动。")
     print("保持此窗口开启。按 Control+C 关闭服务。",flush=True)
-    start_update("prepare")
+    fresh_import=False
+    if pi:
+        import pi_transfer,store
+        fresh_import=pi_transfer.consume_first_start(ROOT,store.day_cn())
+    if fresh_import:
+        with lock:status["message"]="已载入 Mac 核验的八年行情。"
+    else:start_update("prepare")
     if args.open: threading.Timer(.4,lambda:webbrowser.open(ORIGIN+"/")).start()
     try: http.serve_forever()
     except KeyboardInterrupt: pass

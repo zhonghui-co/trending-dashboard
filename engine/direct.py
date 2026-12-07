@@ -2,13 +2,14 @@
 import calendar
 import concurrent.futures
 from functools import lru_cache
+from itertools import islice
 import contextlib
 import datetime as dt
 import math
-import json
-import os
 
 import history
+import pi_window
+import job_progress
 import history_ranges
 import publish
 import security_codes
@@ -27,9 +28,8 @@ FIELDS = {
 }
 
 def progress(action,lo,end,total,completed,day):
-    path=STATE/"progress.json";tmp=path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(dict(action=action,start=lo,end=end,expected=total,completed=completed,lastSaved=day)),encoding="utf8")
-    os.replace(tmp,path)
+    job_progress.report("核对日线",action=action,start=lo,end=end,expected=total,completed=completed,lastSaved=day,unit="交易日")
+
 
 def get_day(provider, day):
     return next(history_ranges.fetch_days(provider,[day],FIELDS))[1]
@@ -39,12 +39,12 @@ def valid_price(q):
     return (all(isinstance(v,(float,int)) and math.isfinite(v) and v>0 for v in values)
             and q["high"] >= max(values) and q["low"] <= min(values) and q["vol"] >= 0)
 
-def suspension_lookup(provider):
+def suspension_lookup(provider, floor=""):
     @lru_cache(maxsize=2)
     def month(year,number):
         prefix=f"{year:04}{number:02}"
         rows=provider.fetch("suspend_d","ts_code,trade_date,suspend_type,suspend_timing",
-            start_date=max("20000103",prefix+"01"),end_date=prefix+str(calendar.monthrange(year,number)[1]),suspend_type="S")
+            start_date=max("20000103",floor,prefix+"01"),end_date=prefix+str(calendar.monthrange(year,number)[1]),suspend_type="S")
         by_day={}
         for row in rows:
             if row["suspend_type"]=="S" and not (row.get("suspend_timing") or "").strip():
@@ -52,13 +52,15 @@ def suspension_lookup(provider):
         return by_day
     return lambda day:month(int(day[:4]),int(day[4:6])).get(day,set())
 
-def security_quote_lookup(provider):
-    @lru_cache(maxsize=128)
+def security_quote_lookup(provider, floor=""):
+    @lru_cache(maxsize=256)
     def by_year(code,year):
-        rows=provider.fetch("daily",FIELDS["daily"],ts_code=code,start_date=year+"0101",end_date=year+"1231")
+        rows=provider.fetch("daily",FIELDS["daily"],ts_code=code,start_date=max(floor,year+"0101"),end_date=year+"1231")
         if any(r["ts_code"]!=code or not r["trade_date"].startswith(year) for r in rows):
             raise ProviderError("逐证券交叉取数返回了其他代码或年份。")
-        return {r["trade_date"]:r for r in rows}
+        result={r["trade_date"]:r for r in rows}
+        if len(result)!=len(rows):raise ProviderError("逐证券交叉取数返回了重复交易日。")
+        return result
     def quote(code,day):
         found=by_year(code,day[:4]).get(day)
         if found:return found
@@ -74,20 +76,32 @@ def check_coverage(stocks,day,codes,suspensions,stock_quote=None,restore=None):
     absent=expected-set(codes)
     suspended=absent & suspensions(day) if absent and day>="20000103" and suspensions else set()
     missing=absent-suspended
-    # The suspension feed does not cover every historical listing suspension.
-    # Recheck small discrepancies through a separate per-security query, never
-    # accept a truncated market-wide response on the strength of its row count.
     status="pending" if missing else "verified"
-    if missing and stock_quote and len(missing)<=max(24,len(expected)//10) and codes:
-        upstream_absent=set()
-        for code in sorted(missing):
-            row=stock_quote(code,day)
-            if row is None:upstream_absent.add(code)
-            elif restore is not None:restore[code]={**row,"ts_code":code}
+    broad=len(missing)>max(24,len(expected)//10)
+    if missing and codes and stock_quote and (not broad or day<"20000103"):
+        # Before the suspension archive, a whole exchange can lack daily bars.
+        # Check a known quote first, then query EVERY missing security separately.
+        # Transport failures propagate and never count as negative observations.
+        symbols=sorted(missing)
+        def account(code,row):
+            if row is None:
+                absent_at_source.add(code)
+            elif restore is not None:
+                restore[code]={**row,"ts_code":code}
+        absent_at_source=set()
+        if broad:
+            controls={code[-3:]:code for code in sorted(codes)}
+            if any(stock_quote(code,day) is None for code in controls.values()):
+                return day,len(expected),len(codes),len(suspended),len(missing),"pending",", ".join(symbols[:8])
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                for code,row in zip(symbols,pool.map(stock_quote,symbols,[day]*len(symbols))):
+                    account(code,row)
+        else:
+            for code in symbols:account(code,stock_quote(code,day))
         missing-=set(restore or {})
         if not missing:status="verified"
-        elif missing==upstream_absent:status="limited"
-    if not expected or (not stock_quote and missing and day<"20000103"):status="limited"
+        elif missing==absent_at_source:status="limited"
+    if not expected or (not stock_quote and missing and not broad and day<"20000103"):status="limited"
     return day,len(expected),len(codes)+len(restore or {}),len(suspended),len(missing),status,", ".join(sorted(missing)[:8])
 
 class CoverageGap(ProviderError):
@@ -169,8 +183,13 @@ def save_day(market, stocks, day, tables, suspensions=None, stock_quote=None):
         revised = bool(changed) or any(
             r[0] not in old_bars or any(v!=old for v,old in zip(r[2:],old_bars[r[0]]) if v is not None)
             for r in bars)
-        if revised or any(old_rates.get(code)!=rate for code,_,rate in rates):
+        # Late moneyflow or price limits affect the published review, but do not
+        # change the price/volume/float inputs of either market index.
+        affects_series=any(r[0] not in old_bars or any(r[i+2] is not None and r[i+2]!=old_bars[r[0]][i]
+                           for i in (0,1,2,3,4,8)) for r in bars)
+        if affects_series or any(old_rates.get(code)!=rate for code,_,rate in rates):
             put(market,"dirty_from",min(meta(market,"dirty_from") or day,day))
+        elif revised:put(market,"snapshot_dirty",True)
 
 def trading_days(provider, start, end):
     days = set()
@@ -210,41 +229,58 @@ def publish_pending(market, stocks):
         return
     print("计算复权、黄白线与定式参数…",flush=True)
     history.calculate(stocks)
+    job_progress.report("计算市场与行业日 K")
     print("计算市场与行业日 K 并发布…",flush=True)
     if dirty or not market.execute("select 1 from series limit 1").fetchone():
         with market:aggregates(market,dirty or min(done))
     import review
+    job_progress.report("核对历史转折与选股记录")
     review.freeze_known()
     rev = publish.publish(market)
     with market: put(market,"dirty_from",None)
     return rev
 
-def run(action, end, start=None, batch=None, force=False, provider=None, repair_days=(), refresh_recent=False):
+def run(action, end, start=None, batch=None, force=False, provider=None, repair_days=(), refresh_recent=False, require_close=None):
+    floor=pi_window.floor()
+    if floor and end==day_cn().strftime("%Y%m%d"):require_close=end
+    if floor and end<floor:raise ValueError("请求的截止日早于树莓派八年窗口。")
+    pi_window.check_space()
     p=provider or Provider()
-    suspensions=suspension_lookup(p)
-    stock_quote=security_quote_lookup(p)
+    suspensions=suspension_lookup(p,floor or "")
+    stock_quote=security_quote_lookup(p,floor or "")
     # UTC+8 cutoff is supplied by jobs.py, including when the host is abroad.
     end_date=dt.datetime.strptime(end,"%Y%m%d").date()
     recent=(end_date-dt.timedelta(days=3*365+1)).strftime("%Y%m%d")
-    lo=start or (FIRST_DAY if action=="full" else recent)
+    lo=max(floor or FIRST_DAY,start or (FIRST_DAY if action=="full" else recent))
     if lo>end: raise ValueError("起始日不能晚于截止日。")
     with contextlib.closing(connect()) as market, history.writer() as stocks:
         if meta(market,"source") not in (None,SOURCE):
             raise ValueError("库来源不符，停止写入。")
+        pi_window.trim(market,stocks,floor)
         security_codes.migrate(market,stocks)
+        job_progress.report("核对证券名录和交易日历")
         reference(market,stocks,p,end)
         bounds=market.execute("select min(day),max(day) from availability").fetchone()
         if bounds[1] and end<bounds[0]:end=bounds[0]
         if bounds[1] and lo>bounds[1]:lo=bounds[1]
         days=trading_days(p,lo,end)
+        if floor and days and lo==floor:
+            with market:put(market,"window_first",days[0])
         if not days: raise ProviderError("所选区间没有交易日。")
         with stocks:
             stocks.executemany("insert or ignore into schedule values(?)",[(day,) for day in days])
         covered={r[0] for r in market.execute("select day from availability")}
         completed={r[0] for r in stocks.execute("select day from daily_sync")}
         audits=dict(market.execute("select day,status from quote_coverage"))
-        stale={d for d, in market.execute("select day from quote_coverage where status='limited' and (checked_on is null or checked_on<=?)",((day_cn().date()-dt.timedelta(days=30)).isoformat(),))}
-        unchecked=[d for d in reversed(days) if d in covered and d in completed and (d in stale or audits.get(d) in (None,"pending"))]
+        stored=set(days)&covered&completed
+        unchecked=[d for d in reversed(days) if d in stored and d not in audits]
+        # Confirm all previously unaudited days. Revisit older source limitations
+        # in rotation without delaying today's quotes behind thousands of repeats.
+        due=(day_cn().date()-dt.timedelta(days=30)).isoformat()
+        stale=(d for d, in market.execute("""select day from quote_coverage where status='limited'
+                    and (checked_on is null or checked_on<=?) order by checked_on,day""",(due,)) if d in stored)
+        unchecked.extend(islice(stale,max(0,batch-len(unchecked)) if batch else 20))
+        job_progress.report("核对历史证券覆盖")
         for d in (unchecked[:batch] if batch else unchecked):
             codes={code for code, in market.execute("select code from bar where day=?",(d,))}
             audit=check_coverage(stocks,d,codes,suspensions,stock_quote)
@@ -252,8 +288,14 @@ def run(action, end, start=None, batch=None, force=False, provider=None, repair_
             audits[d]=audit[5]
         repair_days=set(repair_days)|{d for d,status in audits.items() if status=="pending"}
         missing=[day for day in days if force or day in repair_days or day not in covered or day not in completed]
-        already=set(days)&covered&completed
-        progress(action,lo,end,len(days),len(already),None)
+        # A past audit outside the daily refresh range can still block publication.
+        # Write today's data first and revisit those outstanding audits in this job.
+        backlog=sorted(d for d in repair_days if action=="daily" and not start
+                       and (floor or FIRST_DAY)<=d<lo)
+        target=set(days)|set(backlog)
+        first_target=min(target)
+        already=(target&covered&completed)-set(missing)-set(backlog)
+        progress(action,first_target,end,len(target),len(already),None)
         retry=[]
         if (action=="daily" or refresh_recent) and not force:
             retry=[d for d in days[-5:] if d in covered and (d==days[-1] or market.execute(
@@ -287,12 +329,13 @@ def run(action, end, start=None, batch=None, force=False, provider=None, repair_
             first=max(0,stop-width)
             phases.append((older[first:stop],True))
             stop=first
+        if backlog:phases.append((backlog,False))
         if retry:phases.append((sorted(set(retry)-set(missing)),False))
         budget=batch
-        print("目标区间",lo,end,"开市",len(days),"日，待取",len(missing),"日",flush=True)
+        print("目标区间",lo,end,"开市",len(days),"日，待取",len(missing),"日，区间外历史待核验",len(backlog),"日",flush=True)
         opening_pending=False
         unresolved=[]
-        if action=="full":
+        if action=="full" and not floor:
             import history_start
             opening_pending=not history_start.build() and not covered.issuperset(days)
         for group,backward in phases:
@@ -302,6 +345,11 @@ def run(action, end, start=None, batch=None, force=False, provider=None, repair_
                 budget-=len(group)
             if not group:continue
             for d,tables in history_ranges.fetch_days(p,group,FIELDS):
+                pi_window.check_space()
+                if d==require_close:
+                    raw=tables["daily"]
+                    if not raw or any(not tables["adj_factor"].get(c,{}).get("adj_factor") or not tables["daily_basic"].get(c,{}).get("total_mv") for c in raw):
+                        raise ProviderError(d+" 日线、绝对因子或市值尚未到齐，保留已发布行情，等待下一次盘后检查。")
                 try:save_day(market,stocks,d,tables,suspensions,stock_quote)
                 except CoverageGap as error:
                     unresolved.append(d);print(error,flush=True);already.discard(d);continue
@@ -309,7 +357,7 @@ def run(action, end, start=None, batch=None, force=False, provider=None, repair_
                 if opening_pending and "19911231"<=d<="19920110":
                     history_start.build()
                     opening_pending=False
-                progress(action,lo,end,len(days),len(already),d)
+                progress(action,first_target,end,len(target),len(already),d)
                 print("已保存",d,flush=True)
             publish_pending(market,stocks)
         publish_pending(market,stocks)

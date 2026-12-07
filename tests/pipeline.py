@@ -72,6 +72,17 @@ class Checks(unittest.TestCase):
         with patch.object(server,"LAN_ENABLED",False):
             self.assertFalse(self.handler("192.168.11.2","192.168.11.4").host_ok())
             self.assertTrue(self.handler().host_ok())
+    def test_invalid_api_payload_is_not_an_empty_history(self):
+        provider=sync.Provider.__new__(sync.Provider)
+        provider.token="test"
+        provider.client=Mock()
+        for data in (None,{"fields":["ts_code"]},{"fields":["ts_code"],"items":[[]]}):
+            provider.client.open.return_value=io.BytesIO(json.dumps({"code":0,"data":data}).encode())
+            with self.assertRaises(sync.TransientProviderError):
+                provider.fetch("daily","ts_code",ts_code="000001.SZ")
+        provider.client.open.return_value=io.BytesIO(b'{"code":0,"data":{"fields":["ts_code"],"items":[]}}')
+        self.assertEqual(provider.fetch("daily","ts_code",ts_code="000001.SZ"),[])
+
     def test_transient_errors_resume_without_committing_missing_fields(self):
         import history_ranges
         from unittest.mock import Mock,patch
@@ -153,6 +164,19 @@ class Checks(unittest.TestCase):
             local.headers.update({"Origin":server.ORIGIN,"X-Workbench":"eod"})
             local.do_POST()
             self.assertTrue(rankings.call_args.kwargs["refresh"])
+
+    def test_status_shows_only_the_current_workers_phase(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(server,"ROOT",Path(tmp)), patch.dict(server.status,{"running":False}):
+            state=Path(tmp)/"state/tushare"
+            state.mkdir(parents=True)
+            (state/"job-owner.json").write_text(json.dumps({"pid":os.getpid()}))
+            progress={"stage":"计算个股复权与指标","completed":5,"expected":10,"unit":"只","pid":os.getpid()+1}
+            (state/"progress.json").write_text(json.dumps(progress))
+            self.assertNotIn("progress",server.standard_status())
+            progress["pid"]=os.getpid()
+            (state/"progress.json").write_text(json.dumps(progress))
+            result=server.standard_status()
+            self.assertEqual(result["message"],"计算个股复权与指标 5/10 只")
 
     def test_boundaries(self):
         self.assertEqual(rules.b1_flags(14,[True]*10,22,20,110),rules.WIDE|rules.STRICT)

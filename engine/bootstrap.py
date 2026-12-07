@@ -6,6 +6,8 @@ import os
 import data_audit
 import direct
 import history
+import job_progress
+import pi_window
 import snapshot_integrity
 import store
 import security_codes
@@ -18,6 +20,12 @@ def read_json(path, script=False):
         return json.loads(content)
     except (OSError,ValueError,IndexError):return None
 
+def snapshot_files(cat):
+    parts={row[2] for row in cat["stocks"]}
+    if cat.get("nameHistoryPart") is not None:parts.add(cat["nameHistoryPart"])
+    for years in (cat.get("chartHistory") or {}).get("pages",{}).values():parts.update(years.values())
+    return {"catalog.js","ALL.js","L1.js","L2.js","L3.js","scanner.js"}|{"s%d.js"%i for i in parts}
+
 def snapshot_days():
     root=store.ROOT/"data"
     version=read_json(root/"current.js",True)
@@ -27,29 +35,28 @@ def snapshot_days():
     try:
         if cat.get("version")!=version or cat.get("identityVersion")!=VERSION or cat.get("sampleRule")!="close-to-close-v2":return []
         pages=cat.get("chartHistory") or {}
-        parts={row[2] for row in cat["stocks"]}
-        if cat.get("nameHistoryPart"):parts.add(cat["nameHistoryPart"])
-        for years in pages.get("pages",{}).values():parts.update(years.values())
-        files={"catalog.js","ALL.js","L1.js","L2.js","L3.js","scanner.js"}|{"s%d.js"%i for i in parts}
-        if snapshot_integrity.valid(folder,files):
+        if snapshot_integrity.valid(folder,snapshot_files(cat)):
             return pages.get("days",[])+cat["days"]
     except (KeyError,IndexError,TypeError,AttributeError):pass
     return []
 
 def run(end):
+    job_progress.report("核验本地行情与快照")
     print("检查本地交易日、行情行数和快照文件…",flush=True)
     cached=snapshot_days()
     token=store.ROOT/"tushare.key"
     configured=bool(os.environ.get("TUSHARE_TOKEN") or (token.is_file() and token.stat().st_size))
     with contextlib.closing(store.connect()) as market, history.writer() as stocks:
+        pi_window.trim(market,stocks,pi_window.floor())
         security_codes.migrate(market,stocks)
         bars=dict(market.execute("select day,count(*) from bar group by day"))
         quotes=dict(stocks.execute("select day,count(*) from quote group by day"))
         checkpoints={d:(n,f) for d,n,f in stocks.execute("select day,quotes,factors from daily_sync")}
         # Use the recorded number of factors on that date. Early upstream blanks
         # are valid, a factor that was present when the day was saved is recoverable.
-        missing_market=dict(market.execute("select day,count(*) from bar not indexed where factor is null group by day"))
-        missing_stock=dict(stocks.execute("select day,count(*) from quote not indexed where factor is null group by day"))
+        # Group only the sparse misses; a day-index scan would seek every full row.
+        missing_market=dict(market.execute("select day,count(*) from bar where factor is null group by +day"))
+        missing_stock=dict(stocks.execute("select day,count(*) from quote where factor is null group by +day"))
         availability={r[0] for r in market.execute("select day from availability")}
         retry={d for d in availability|set(checkpoints)|set(bars)|set(quotes)
                if d not in availability or not bars.get(d) or bars[d]!=quotes.get(d) or
@@ -69,8 +76,10 @@ def run(end):
         needs_calc=stocks.execute("select 1 from state where dirty=1 or version is null or version<>? limit 1",(history.PARAM_VERSION,)).fetchone()
         if availability and (needs_calc or sorted(availability)!=cached):
             with market:store.put(market,"snapshot_dirty",True)
-        if availability and (retry or availability!=series or availability!=candles):
-            with market:store.put(market,"dirty_from",min(availability))
+        repair_series=retry | (availability ^ series) | (availability ^ candles)
+        if availability and repair_series:
+            earliest=min(repair_series)
+            with market:store.put(market,"dirty_from",min(earliest,store.meta(market,"dirty_from") or earliest))
         scheduled=[r[0] for r in stocks.execute("select day from schedule order by day")]
         certificate=read_json(store.STATE/"verified.json") or {}
         current=direct.publish.is_current(market,history.info(stocks,"calculation_epoch"))
@@ -92,6 +101,10 @@ def run(end):
         return
     print("对照 TuShare 交易日历，自动续接未完成日期…",flush=True)
     days=direct.run("full",end,repair_days=retry,refresh_recent=certificate.get("through")!=end)
+    certify(end,days)
+
+def certify(end,days):
+    job_progress.report("逐日核验行情、复权参数和快照")
     print("逐日核验两个行情库、复权参数和发布日历…",flush=True)
     if not days:raise ValueError("未收到可核验的开市日。")
     result=data_audit.inspect(days[0],days[-1])

@@ -22,6 +22,8 @@ from store import ROOT,ashare,day_cn
 from sync import Provider,ProviderError
 from rules import indicator_rows,RULE_VERSION
 
+import pi_window
+import job_progress
 import filelock as fcntl
 
 HDB=ROOT/"state"/"tushare"/"stocks.sqlite"
@@ -158,22 +160,27 @@ def fetch_range(c,p,code,lo,hi):
     return len(rows),missing
 
 def sync_history(c,p,end,force=False,only=None,max_ranges=None):
+    floor=pi_window.floor() or "19900101"
+    if end<floor:raise ValueError("请求的截止日早于行情窗口。")
     used=0;incomplete=False
     master(c,p)
     # API returns actual trading records. Empty suspended/delisted intervals retain zero bars.
     if not only:
-        for year in range(1990,int(end[:4])+1):
+        for year in range(int(floor[:4]),int(end[:4])+1):
             if year<int(end[:4]) and info(c,"calendar_"+str(year)):continue
-            cal=p.fetch("trade_cal","cal_date,is_open",exchange="SSE",start_date=str(year)+"0101",end_date=min(end,str(year)+"1231"))
+            lo,hi=max(floor,str(year)+"0101"),min(end,str(year)+"1231")
+            cal=p.fetch("trade_cal","cal_date,is_open",exchange="SSE",start_date=lo,end_date=hi)
             if not cal:raise ProviderError("交易日历为空 "+str(year))
             with c:
-                c.executemany("insert or ignore into schedule values(?)",[(r["cal_date"],) for r in cal if int(r["is_open"])])
+                c.executemany("insert or ignore into schedule values(?)",[(r["cal_date"],) for r in cal if lo<=r["cal_date"]<=hi and int(r["is_open"])])
                 setinfo(c,"calendar_"+str(year),end)
     rows=list(c.execute("select code,listed,delisted from instrument where listed is not null order by code"))
     for i,(code,listed,delisted) in enumerate(rows):
         if only and code!=only:continue
         last=min(delisted or end,end)
-        for lo,hi in periods(listed,last):
+        for lo,hi in periods(max(listed,floor),last):
+            if lo>hi:continue
+            pi_window.check_space()
             verified=c.execute("select max(hi) from checkpoint where code=? and lo=? and missing_factors=0",(code,lo)).fetchone()[0]
             if not force and verified and verified>=hi:continue
             start=lo if force or not verified else (dt.datetime.strptime(verified,"%Y%m%d")+dt.timedelta(days=1)).strftime("%Y%m%d")
@@ -266,6 +273,8 @@ def calculate_stock(c,code):
 def calculate(c,only=None):
     todo=[r[0] for r in c.execute("select code from state where dirty=1 or version is null or version<>? order by code",(PARAM_VERSION,)) if not only or r[0]==only]
     for i,code in enumerate(todo):
+        if i%25==0:job_progress.report("计算个股复权与指标",completed=i,expected=len(todo),unit="只")
+        pi_window.check_space()
         calculate_stock(c,code)
         if i%500==0:print("复权及参数",i+1,"/",len(todo),flush=True)
     if todo:

@@ -9,11 +9,34 @@ import sys
 import shutil
 import xml.etree.ElementTree as ET
 
+if __package__:
+    from . import pi_host
+else:
+    import pi_host
+
 ROOT=Path(__file__).resolve().parents[1]
 LABEL="local.zhixing.daily"
 
 
+def mac_schedule_error(root):
+    logs=root/"state"/"tushare"
+    errors=logs/"schedule-errors.log"
+    output=logs/"schedule.log"
+    try:
+        if output.is_file() and output.stat().st_mtime_ns>errors.stat().st_mtime_ns:
+            return None
+        with errors.open("rb") as stream:
+            stream.seek(max(0,errors.stat().st_size-4096))
+            lines=stream.read().decode("utf8",errors="replace").splitlines()
+    except OSError:
+        return None
+    if lines and str(root/"jobs.py") in lines[-1] and "Operation not permitted" in lines[-1]:
+        return "最近一次后台错误记录显示，macOS 拒绝定时任务读取项目里的 jobs.py。打开项目启动器可在前台更新。如需后台运行，可将整个项目移到主目录下的普通文件夹，再启用该目录的定时更新。"
+    return None
+
+
 def status():
+    if (ROOT/"state/pi-installation").is_file():return pi_host.timer_status()
     if sys.platform=="darwin":
         tool="launchctl"
         command=[tool,"print","gui/"+str(os.getuid())+"/"+LABEL]
@@ -33,7 +56,7 @@ def status():
         try:out=" ".join(ET.fromstring(out).itertext())
         except ET.ParseError:pass
     active=result.returncode==0 and (tool!="crontab" or any(l.endswith("# "+LABEL) for l in out.splitlines()))
-    return {"available":True,"registered":active,"thisFolder":active and (str(ROOT/"jobs.py") in out or shlex.quote(str(ROOT/"jobs.py")).replace("%","\\%") in out),"tool":tool}
+    return {"lastError":mac_schedule_error(ROOT) if sys.platform=="darwin" else None,"available":True,"registered":active,"thisFolder":active and (str(ROOT/"jobs.py") in out or shlex.quote(str(ROOT/"jobs.py")).replace("%","\\%") in out),"tool":tool}
 
 def main():
     p=argparse.ArgumentParser()
@@ -41,6 +64,10 @@ def main():
     p.add_argument("--remove",action="store_true")
     a=p.parse_args()
     if a.install and a.remove:p.error("请选择安装或移除")
+    if (ROOT/"state/pi-installation").is_file():
+        if a.install or a.remove:pi_host.set_timer(a.install)
+        else:print("北京时间 16:30 开始盘后检查。")
+        return
     args=[sys.executable,"-X","utf8","-u",str(ROOT/"jobs.py"),"scheduled"]
     if not (a.install or a.remove):
         print("每小时执行",subprocess.list2cmdline(args));return

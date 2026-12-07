@@ -11,27 +11,42 @@ ROOT=Path(__file__).resolve().parents[1]
 
 class StartUp(unittest.TestCase):
     def test_empty_resume_and_repair(self):
+        self.check_installation(False)
+
+    def test_pi_empty_resume_and_repair(self):
+        self.check_installation(True)
+
+    def check_installation(self, pi):
         with tempfile.TemporaryDirectory() as tmp:
             folder=Path(tmp)
             shutil.copytree(ROOT/"engine",folder/"engine",ignore=shutil.ignore_patterns("__pycache__"))
             shutil.copy2(ROOT/"jobs.py",folder)
+            if pi:
+                (folder/"state").mkdir()
+                (folder/"state/pi-installation").touch()
             result=subprocess.run([sys.executable,"-c",FIXTURE],cwd=folder,
                 env=dict(os.environ,TUSHARE_TOKEN="test-fixture"),capture_output=True,text=True,timeout=60)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
 
 FIXTURE="""
+import datetime as dt
 import json,os,sys
 from pathlib import Path
 import jobs
 import direct,store,history,bootstrap
 from unittest.mock import patch
 
-days=['19901219','19901220','19901221']
+pi=Path("state/pi-installation").exists()
+if pi:
+    store.day_cn=lambda:dt.datetime(2026,12,7,20)
+days=['20181207','20181210','20181211'] if pi else ['19901219','19901220','19901221']
 requests=[]
 class Provider:
     def fetch(self,api,fields,**p):
         if api=='trade_cal':
+            if pi:assert p['start_date']>=days[0]
             return [dict(cal_date=d,is_open=1) for d in days]
+        if api in ('moneyflow','stk_limit'):return []
         lo=p.get('trade_date',p.get('start_date'))
         hi=p.get('trade_date',p.get('end_date'))
         selected=[d for d in days if lo<=d<=hi]
@@ -50,6 +65,10 @@ stamp=Path('state/tushare/verified.json')
 with patch.object(direct,'Provider',return_value=Provider()),patch.object(direct,'reference',reference):
     assert jobs.main()==0
     assert requests==days and bootstrap.snapshot_days()==days
+    if pi:
+        folder=Path('data/releases')/json.loads(stamp.read_text())['version']
+        assert bootstrap.read_json(folder/'catalog.js',True)['historyFloor']==days[0]
+        assert not Path('data/history-start.json').exists()
     assert json.loads(stamp.read_text())['counts']['技术参数记录']==3
     requests.clear()
     with patch.object(direct,'trading_days',side_effect=AssertionError('已核验日重复下载')):

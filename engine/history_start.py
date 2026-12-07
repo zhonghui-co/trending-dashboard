@@ -6,6 +6,7 @@ from pathlib import Path
 import tempfile
 import filelock
 import history
+import pi_window
 import publish
 import store
 from sync import aggregates
@@ -16,6 +17,7 @@ POINTER=store.ROOT/"data"/"history-start.json"
 
 
 def available():
+    if pi_window.enabled():return None
     try:
         data=json.loads(POINTER.read_text(encoding="utf8"))
         if (store.ROOT/"data/releases"/data["version"]/"catalog.js").is_file():return data
@@ -24,6 +26,7 @@ def available():
 
 
 def build():
+    if pi_window.enabled():return None
     existing=available()
     if existing:return existing
     store.STATE.mkdir(parents=True,exist_ok=True)

@@ -49,6 +49,48 @@ class ReviewFixes(unittest.TestCase):
         self.assertEqual((result[2],result[4],result[5],result[6]),(2,1,"limited","C"))
         self.assertEqual(restored,{"B":row})
 
+    def test_wide_early_gaps_require_successful_individual_queries(self):
+        day="19950209"
+        codes=[f"{i:06}.SZ" for i in range(1,31)]
+        control="600001.SH"
+        with self.s:
+            self.s.executemany("insert into instrument(code,listed) values(?,'19920101')",[(c,) for c in [control,*codes]])
+        def quote(code,d):
+            if code in (control,codes[-1]):return {"ts_code":code,"trade_date":d}
+        rows={}
+        lookup=Mock(side_effect=quote)
+        audit=direct.check_coverage(self.s,day,{control},None,lookup,rows)
+        self.assertEqual(audit[2:6],(2,0,29,"limited"))
+        self.assertEqual(set(rows),{codes[-1]})
+        self.assertEqual({call.args[0] for call in lookup.call_args_list},set(codes)|{control})
+        self.assertEqual(direct.check_coverage(self.s,day,{control},None,lambda c,d:None,{})[5],"pending")
+        def unreliable(code,d):
+            if code==codes[5]:raise direct.ProviderError("timeout")
+            return quote(code,d)
+        with self.assertRaisesRegex(direct.ProviderError,"timeout"):
+            direct.check_coverage(self.s,day,{control},None,unreliable,{})
+        lookup.reset_mock()
+        self.assertEqual(direct.check_coverage(self.s,"20261207",{control},None,lookup,{})[5],"pending")
+        lookup.assert_not_called()
+
+    def test_daily_revisits_historical_days_that_hold_up_publication(self):
+        old="19930917"
+        recent="20261204"
+        with self.m:
+            self.m.execute("insert into availability values(?,'TuShare','已返回')",(recent,))
+            for d in (old,recent):
+                self.m.execute("insert into quote_coverage(day,status) values(?,?)",(d,"pending" if d==old else "verified"))
+        with self.s:self.s.execute("insert into daily_sync(day) values(?)",(recent,))
+        fetched=[]
+        def stream(provider,days,fields):
+            for d in days:
+                fetched.append(d)
+                yield d,{}
+        with patch.object(direct,"connect",return_value=store.connect(self.root/"market.sqlite")), patch.object(history,"writer",return_value=contextlib.nullcontext(self.s)), patch.object(direct.security_codes,"migrate"), patch.object(direct,"reference"), patch.object(direct,"trading_days",return_value=[recent]), patch.object(direct.history_ranges,"fetch_days",stream), patch.object(direct,"save_day"), patch.object(direct,"publish_pending"):
+            result=direct.run("daily",recent,provider=Mock())
+        self.assertEqual(result,[recent])
+        self.assertCountEqual(fetched,[old,recent])
+
     def test_share_only_migration(self):
         with self.s:self.s.execute("insert into shares values('300114.SZ','20250214',12345)")
         security_codes.migrate(self.m,self.s)

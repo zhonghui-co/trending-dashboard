@@ -30,10 +30,21 @@ def install(stage,dest):
         children[:]=[name for name in children if name!="__pycache__"]
         for name in files:
             rel=(base/name).relative_to(stage)
-            if rel.parts[0].startswith(".") or name in ("project.json","tushare.key") or name.endswith(".pyc"):continue
+            if rel.parts[0].startswith(".") or name in ("project.json","tushare.key","pi-resume.json") or name.endswith(".pyc"):continue
             target=dest/rel
             target.parent.mkdir(parents=True,exist_ok=True)
             os.replace(base/name,target)
+    atomic_text(dest/"state/pi-installation","rolling-8y\n")
+    if (stage/"pi-resume.json").is_file():
+        sys.path.insert(0,str(dest/"engine"))
+        import pi_transfer
+        pi_transfer.resume_install(dest,pi_transfer.read(stage/"pi-resume.json"),activate=True)
+        return
+    if (stage/"pi-data/manifest.json").is_file():
+        sys.path.insert(0,str(dest/"engine"))
+        import pi_transfer
+        pi_transfer.install(stage/"pi-data",dest)
+        return
     pointer=stage/"data/current.js"
     if pointer.is_file():
         active=dest/"data/current.js"
@@ -65,7 +76,8 @@ def atomic_text(path,text):
 def managed_status():
     client=urllib.request.build_opener(urllib.request.ProxyHandler({}))
     identity=hashlib.sha256(os.fsencode(str(ROOT))).hexdigest()[:24]
-    for port in range(8765,8773):
+    ports=(8765,) if (ROOT/"state/pi-installation").is_file() else range(8765,8773)
+    for port in ports:
         try:
             with client.open(f"http://127.0.0.1:{port}/api/status",timeout=.8) as f:state=json.load(f)
             if state.get("instance")==identity and state.get("app")=="zhixing-eod" and state.get("lanEnabled"):
@@ -84,7 +96,7 @@ def existing_cron():
     if p.returncode and "no crontab" not in p.stderr.lower():raise RuntimeError("无法读取当前用户的 crontab。")
     return p.stdout.splitlines()
 
-def systemd(label,cron):
+def systemd(label):
     folder=Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")/"systemd/user"
     start="/bin/sh "+unit_arg(ROOT/"start.sh")
     svc=label+".service";job=label+"-data"
@@ -92,24 +104,56 @@ def systemd(label,cron):
                 " server.py\nRestart=on-failure\nRestartSec=5\n[Install]\nWantedBy=default.target\n")
     atomic_text(folder/(job+".service"),"[Unit]\nDescription=Trending Trade daily data\n[Service]\nType=oneshot\nExecStart="+
                 start+" jobs.py scheduled\nSuccessExitStatus=75\n")
-    atomic_text(folder/(job+".timer"),"[Unit]\nDescription=Hourly trading data check\n[Timer]\nOnCalendar=hourly\nPersistent=true\n[Install]\nWantedBy=timers.target\n")
+    atomic_text(folder/(job+".timer"),"[Unit]\nDescription=Beijing market close and late data checks\n[Timer]\n"+
+                "OnCalendar=*-*-* 16:30,40,50:00 Asia/Shanghai\nOnCalendar=*-*-* 17:00,15:00 Asia/Shanghai\n"+
+                "OnCalendar=*-*-* 18:00:00 Asia/Shanghai\nAccuracySec=1s\nPersistent=true\n[Install]\nWantedBy=timers.target\n")
     ctl=["systemctl","--user"]
     run(ctl+["daemon-reload"]);run(ctl+["enable",svc]);run(ctl+["restart",svc])
-    if cron:
-        run(ctl+["disable","--now",job+".timer"])
-    else:run(ctl+["enable","--now",job+".timer"])
+    run(ctl+["enable","--now",job+".timer"])
+    run(ctl+["restart",job+".timer"])
     return "systemd 用户服务（开机启动）"
+
+def tick_line(label):
+    command=shlex.join(["/bin/sh",str(ROOT/"start.sh")])
+    log=shlex.quote(str(ROOT/"state/tushare/pi-daily.log"))
+    return ("*/5 * * * * "+command+" scheduler/pi_host.py tick >> "+log+" 2>&1").replace("%","\\%")+" # "+label
+
+
+def timer_status():
+    label=named_job()
+    unit=label+"-data.timer"
+    config=Path(os.environ.get("XDG_CONFIG_HOME") or Path.home()/".config")/"systemd/user"
+    if (config/unit).is_file() and shutil.which("systemctl"):
+        enabled=quiet(["systemctl","--user","is-enabled",unit])
+        active=quiet(["systemctl","--user","is-active",unit])
+        return dict(available=True,registered=enabled and active,thisFolder=enabled and active,tool="systemd",beijingClose="16:30")
+    has_cron=bool(shutil.which("crontab"))
+    active=has_cron and tick_line(label) in existing_cron()
+    return dict(available=has_cron,registered=active,thisFolder=active,tool="crontab",beijingClose="16:30")
+
+
+def set_timer(install):
+    label=named_job()
+    status=timer_status()
+    if status["tool"]=="systemd":
+        run(["systemctl","--user","enable" if install else "disable","--now",label+"-data.timer"])
+    elif status["available"]:
+        tick=tick_line(label)
+        lines=[l for l in existing_cron() if l!=tick and not has_daily([l])]
+        if install:lines.append(tick)
+        run(["crontab","-"],input="".join(l+"\n" for l in lines),text=True)
+    else:raise RuntimeError("未找到可用的树莓派定时任务服务。")
+
 
 def cron_start(label):
     lines=existing_cron()
     marker=" # "+label
-    lines=[line for line in lines if not line.endswith(marker)]
+    lines=[line for line in lines if not line.endswith(marker) and not has_daily([line])]
     command=shlex.join(["/bin/sh",str(ROOT/"start.sh")])
     state=ROOT/"state/tushare";state.mkdir(parents=True,exist_ok=True)
     log=shlex.quote(str(state/"pi-web.log"))
     lines.append(("@reboot "+command+" scheduler/pi_host.py detached >> "+log+" 2>&1").replace("%","\\%")+marker)
-    if not has_daily(lines):
-        lines.append(("15 * * * * "+command+" jobs.py scheduled >> "+shlex.quote(str(state/"pi-daily.log"))+" 2>&1").replace("%","\\%")+marker)
+    lines.append(tick_line(label))
     run(["crontab","-"],input="\n".join(lines)+"\n",text=True)
     start_detached()
     return "用户 crontab（@reboot 启动）"
@@ -141,9 +185,18 @@ def start_detached():
     atomic_text(state/"pi-web.pid",f"{proc.pid} {start_stamp(proc.pid)}")
 
 def has_daily(lines):
-    return any(line.endswith("# local.zhixing.daily") and str(ROOT/"jobs.py").replace("%","\\%") in line for line in lines)
+    for line in lines:
+        if line.endswith("# local.zhixing.daily"):
+            try:args=shlex.split(line.replace(r"\%","%"),comments=True)
+            except ValueError:continue
+            if args[-2:]==[str(ROOT/"jobs.py"),"scheduled"]:return True
+    return False
 
 def supervise():
+    sys.path.insert(0,str(ROOT/"engine"))
+    import pi_window, pi_seed, pi_transfer
+    pi_transfer.recover(ROOT)
+    pi_seed.limit_active(ROOT/"data",pi_window.rolling_floor())
     uid=str(os.getuid())
     if Path("/run/user/"+uid).is_dir():os.environ.setdefault("XDG_RUNTIME_DIR","/run/user/"+uid)
     label=named_job()
@@ -164,9 +217,9 @@ def supervise():
         except (OSError,RuntimeError):
             print("现有 crontab 无法读取，保留原表并使用 systemd 数据任务。",file=sys.stderr)
             lines=[]
-        mode=systemd(label,has_daily(lines))
-        if any(line.endswith(" # "+label) for line in lines):
-            run(["crontab","-"],input="\n".join(l for l in lines if not l.endswith(" # "+label))+"\n",text=True)
+        mode=systemd(label)
+        retained=[l for l in lines if not l.endswith(" # "+label) and not has_daily([l])]
+        if retained!=lines:run(["crontab","-"],input="".join(l+"\n" for l in retained),text=True)
     elif shutil.which("crontab"):
         mode=cron_start(label)
     else:
@@ -175,13 +228,27 @@ def supervise():
     for _ in range(45):
         port=managed_status()
         if port:
-            print(json.dumps(dict(port=port,mode=mode,freeGiB=shutil.disk_usage(ROOT).free/1024**3),ensure_ascii=False))
+            print(json.dumps(dict(port=port,mode=mode,schedule=timer_status(),freeGiB=shutil.disk_usage(ROOT).free/1024**3),ensure_ascii=False))
             return
         time.sleep(1)
     raise RuntimeError("服务已启动但健康检查超时，请检查用户服务日志或 state/tushare/pi-web.log。")
 
 if __name__=="__main__":
-    if sys.argv[1:2]==["install"] and len(sys.argv)==3:install(ROOT,Path(sys.argv[2]))
+    if sys.argv[1:2]==["verify"] and len(sys.argv)==3:
+        sys.path.insert(0,str(ROOT/"engine"))
+        import pi_transfer
+        if (ROOT/"pi-data/manifest.json").exists():
+            doc=pi_transfer.verify(ROOT/"pi-data")
+            pi_transfer.check_target(Path(sys.argv[2]),doc)
+        elif (ROOT/"pi-resume.json").is_file():
+            pi_transfer.resume_install(Path(sys.argv[2]),pi_transfer.read(ROOT/"pi-resume.json"))
+    elif sys.argv[1:2]==["install"] and len(sys.argv)==3:install(ROOT,Path(sys.argv[2]))
     elif sys.argv[1:]==["start"]:supervise()
+    elif sys.argv[1:]==["tick"]:
+        sys.path.insert(0,str(ROOT/"engine"))
+        import pi_close,store
+        now=store.day_cn()
+        if (now.hour,now.minute) in pi_close.SLOTS:
+            os.execv(sys.executable,[sys.executable,str(ROOT/"jobs.py"),"scheduled"])
     elif sys.argv[1:]==["detached"]:start_detached()
     else:raise SystemExit("用法：pi_host.py install 目标目录 | start")

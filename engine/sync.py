@@ -35,7 +35,13 @@ class Provider:
                             time.sleep(25)
                             continue
                         raise ProviderError(api+" 未获有效响应，请检查积分、权限与请求频率。")
-                    data=env.get("data") or {};part=[dict(zip(data["fields"],r)) for r in data.get("items",[])]
+                    data=env.get("data")
+                    if not isinstance(data,dict) or not isinstance(data.get("fields"),list) or not isinstance(data.get("items"),list):
+                        raise TransientProviderError(api+" 返回的数据结构不完整，稍后重试。")
+                    fields_out=data["fields"]
+                    if any(not isinstance(row,list) or len(row)!=len(fields_out) for row in data["items"]):
+                        raise TransientProviderError(api+" 返回了不完整的数据行，稍后重试。")
+                    part=[dict(zip(fields_out,row)) for row in data["items"]]
                     break
                 except (OSError,ValueError) as exc:
                     if attempt==2: raise TransientProviderError(api+" 网络连接失败，请检查本机到 TuShare 的连接。") from None

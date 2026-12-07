@@ -1907,7 +1907,7 @@ function bindRotation(focus) {
   const range = Market.chartRange(TCatalog.days[memo.t],memo.historyBatches);
   const stock = Market.chartSource(focus,range), market = Market.chartSource("ALL",range);
   const older = $("loadOlder");
-  const canBackfill = !range.more && Market.chartDays()[0]>"19901219" && hostControls() && !frozenRevision;
+  const canBackfill = !range.more && Market.chartDays()[0]>chartFloor() && hostControls() && !frozenRevision;
   older.hidden = !range.more && !canBackfill;
   older.textContent = range.more ? "加载更早 " + range.more + " 年" : "补取更早 3 年";
   older.disabled = true;
@@ -2985,9 +2985,9 @@ async function scanHistory(state,older) {
   const needPrices=local && (TCatalog.seedEnd || !snapshotBase(state.code,memo.t));
   let start=publishedStart;
   if(older && state.first && publishedStart>=state.first) {
-    if(!local || state.first<="19901219"){state.full=true;return;}
+    if(!local || state.first<=chartFloor()){state.full=true;return;}
     start=String(Number(state.first.slice(0,4))-3)+"0101";
-    if(start<"19901219")start="19901219";
+    if(start<chartFloor())start=chartFloor();
   }
   state.pending=(async()=>{
     // Market regimes come from the same seeded three-year pages as today's review.
@@ -3011,7 +3011,7 @@ async function scanHistory(state,older) {
     state.calendar=all.filter(d=>d>=first && d<=state.day);
     state.first=start;
     if(older)state.batches++;
-    state.full=local?start==="19901219":first<=state.packedStart;
+    state.full=local?start===chartFloor():first<=state.packedStart;
     buildScanSeries(state);
   })();
   try {await state.pending;}finally{state.pending=null;}
@@ -4537,6 +4537,8 @@ function csvImport() {
 const hostControls = () =>
   location.protocol === "http:" && location.hostname === "127.0.0.1";
 let lanClient=false;
+let hostHistoryFloor="19901219";
+const chartFloor=()=>frozenRevision ? (TCatalog.historyFloor || "19901219") : [hostHistoryFloor,TCatalog.historyFloor || "19901219"].sort()[1];
 const localHTTP = () => hostControls() || lanClient;
 function settings() {
   const i = memo.t,
@@ -4596,8 +4598,7 @@ function settings() {
           date(h.first) +
           " 至 " +
           date(h.last) +
-          "。逐股上市历史核对至：" +
-          (h.verifiedThrough ? date(h.verifiedThrough) : "待补齐") +
+          (h.verifiedThrough ? "。逐股历史单独核对至 "+date(h.verifiedThrough) : "") +
           "。已有行情中，尚缺绝对因子 " +
           fmt(h.bars - h.absoluteFactors, 0) +
           " 条，尚缺技术参数 " +
@@ -4638,6 +4639,10 @@ async function syncStatus(start) {
     out.textContent = x.providerConfigured === false && !x.running
       ? "可使用已下载的行情。要获取新交易日，请先配置 TuShare 密钥。"
       : x.message;
+    if (x.piClose) {
+      const h=x.piClose, phase={running:"正在更新",partial:"已发布，等待补齐字段",ready:"已就绪",closed:"休市",retry:"等待重试"};
+      out.textContent+="　树莓派盘后更新 16:30（北京时间）"+(phase[h.status]?"，"+date(h.day)+" "+phase[h.status]:"")+"。";
+    }
     if (!x.running && x.verified && x.verified.version===x.version) {
       const v=x.verified;
       out.textContent += "　两库已比对 "+date(v.first)+" 至 "+date(v.last)+"，"+v.days+" 个交易日，"+(v.counts?.["个股原价"] ?? 0).toLocaleString()+" 条个股日线。"+(v.securityCoverage ? "在籍覆盖通过 "+v.securityCoverage.verified+" 天，证据有限 "+v.securityCoverage.limited+" 天。" : "在籍覆盖待核验。")+(v.partialDays ? "其中 "+v.partialDays+" 天存在源端字段缺数，保留空值。" : "");
@@ -4917,7 +4922,7 @@ async function act(key, val) {
   if(key==="focus" || key==="unfocus")industryChosen=true;
   if (key==="retryHistorical") {await historyDownload(val);return;}
   if (key==="chartOrigin") {
-    if (Market.chartDays()[0]<="19901219") openOriginView();
+    if (Market.chartDays()[0]<=chartFloor()) openOriginView();
     else if (localHTTP() && !frozenRevision) await historyDownload("first");
     else {memo.historyBatches=100;memo.chartEnd=Math.min(memo.window-1,Market.chartDays().indexOf(today()));render();notify("已到此快照起点 "+date(Market.chartDays()[0]));}
     return;
@@ -5298,7 +5303,9 @@ async function act(key, val) {
       const s=await response.json();
       if (!response.ok) throw Error(s.error || "本机定时任务不可用。");
       const status=s.registered?(s.thisFolder?"已启用此目录。":"已注册其他目录的工作台。"):"尚未启用。";
-      $("dialogBody").innerHTML='<p>'+status+' 每小时检查一次，以北京时间 18 时为盘后更新界线。同一交易日完成后，再分批补早期历史。</p>'+
+      const timing=s.beijingClose ? "北京时间 16:30 开始。当日数据尚未到齐时，16:40、16:50、17:00、17:15 和 18:00 再检查。" : "每小时检查一次，以北京时间 18 时为盘后更新界线。同一交易日完成后，再分批补早期历史。";
+      $("dialogBody").innerHTML='<p>'+status+' '+timing+'</p>'+
+        (s.lastError?'<p class="help">'+esc(s.lastError)+'</p>':'')+
         (s.available?'<div class="actions">'+btn("installSchedule",s.registered?"改用当前目录":"启用定时更新")+
            (s.thisFolder?btn("removeSchedule","停用定时更新"):"")+'</div>':'<p>此系统未提供 '+esc(s.tool)+'。可通过系统任务调用 jobs.py scheduled。</p>');
     } catch(e) { $("dialogBody").textContent=e.message; }
@@ -5309,12 +5316,14 @@ async function act(key, val) {
     modal(date(day)+" 数据覆盖","正在核对本机行情库…");
     try {
       const r=await reviewRequest("coverage",{day});
-      const fields=r["覆盖条数"], coverage=r["证券覆盖核验"] || {};
+      const fields=r["覆盖条数"], coverage=r["证券覆盖核验"] || {}, detail=r["当日证券覆盖"];
       $("dialogBody").innerHTML='<table><thead><tr><th>字段</th><th>记录数</th></tr></thead><tbody>'+
         Object.entries({...fields,...r["与前一交易日比较"]}).map(([label,n])=>'<tr><td>'+esc(label)+'</td><td>'+fmt(n,0)+'</td></tr>').join("")+
         '</tbody></table><p class="help">'+(r["按日两库及市场走势缺口"].length?'两库或市场走势存在缺口。':'已核对市场日线、个股日线与市场走势。')+
         (coverage.verified?'在籍证券已逐只核验。':coverage.limited?'名录、停牌记录或行情源覆盖有限。':coverage.pending?'有在籍证券缺日线，待补取。':'当日在籍覆盖尚未核验。')+
-        (r["部分字段缺数日期"].length?'部分字段缺数。':'各项均覆盖当日行情。')+'</p>';
+        (r["部分字段缺数日期"].length?'部分字段缺数。':'各项均覆盖当日行情。')+'</p>'+
+        (detail?.["在籍证券"]!=null ? '<p class="help">在籍 '+fmt(detail["在籍证券"],0)+' 只，有日线 '+fmt(detail["日线证券"],0)+' 只，确认停牌 '+fmt(detail["确认停牌"],0)+' 只，缺报价待确认 '+fmt(detail["待确认证券"],0)+' 只。'+
+          (detail["示例"]?'缺报价示例 '+esc(detail["示例"])+'。':'')+'</p>' : '');
     } catch(e) { $("dialogBody").textContent=e.message; }
     return;
   }
@@ -5611,24 +5620,26 @@ async function showPreparation() {
   try {
     const s=await fetch("/api/status").then(r=>r.json());
     const p=s.progress, fresh=s.version && s.version!==TCatalog.version;
-    button.textContent=s.running ? (p && p.completed<p.expected ? "补行情 "+Math.floor(100*p.completed/p.expected)+"%" : "行情准备中") :
+    button.textContent=s.running ? (p?.stage ? p.stage+(p.expected ? " "+Math.floor(100*p.completed/p.expected)+"%" : "") : "行情准备中") :
       fresh ? "新行情已就绪" : s.lastJob?.ok===false ? "行情待重试" : "数据与备份";
     button.title=s.message;
     if(s.running)prepareTimer=setTimeout(showPreparation,5000);
   } catch {button.title="本机服务暂不可用";}
 }
 async function init() {
-  if (!hostControls() && location.protocol==="http:" && /^[\d.]+$/.test(location.hostname)) {
+  if (!hostControls() && location.protocol==="http:" && (/^[\d.]+$/.test(location.hostname) || (location.hostname==="raspberrypi.local" && location.port==="8765"))) {
     try {
       const res=await fetch("/api/status");
       if (res.ok) {
         const host=await res.json();
         lanClient=host.app==="zhixing-eod" && host.lanEnabled===true;
+        if(lanClient && host.historyFloor)hostHistoryFloor=host.historyFloor;
       }
     } catch { /* A static copy can still read its published snapshot. */ }
   }
   if (hostControls() && !frozenRevision) {
     const host=await fetch("/api/status").then(r=>r.json());
+    if(host.historyFloor)hostHistoryFloor=host.historyFloor;
     if (host.apiVersion!==3) {
       $("fatal").innerHTML='<section class="panel setup"><h2>此端口仍在运行旧版工作台</h2><p>打开本文件夹的启动器进入新版，或先关闭旧服务，再用原端口启动。原浏览器账本可在这里导出。</p><button id="oldBackup">导出此端口的账本</button></section>';
       $("oldBackup").onclick=()=>download("知行账本.json",JSON.stringify(readStore(),null,2));

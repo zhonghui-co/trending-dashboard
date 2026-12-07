@@ -41,14 +41,13 @@ class PiDeploy(unittest.TestCase):
 
     def test_systemd_units_and_duplicate_schedule(self):
         with tempfile.TemporaryDirectory() as tmp,patch.dict("os.environ",XDG_CONFIG_HOME=tmp),patch.object(pi_host,"run") as run:
-            pi_host.systemd("trade-test",False)
+            pi_host.systemd("trade-test")
             folder=Path(tmp)/"systemd/user"
             self.assertIn("server.py",(folder/"trade-test.service").read_text())
             self.assertIn("jobs.py scheduled",(folder/"trade-test-data.service").read_text())
-            self.assertIn("OnCalendar=hourly",(folder/"trade-test-data.timer").read_text())
+            self.assertIn("16:30,40,50:00 Asia/Shanghai",(folder/"trade-test-data.timer").read_text())
             run.assert_any_call(["systemctl","--user","enable","--now","trade-test-data.timer"])
-            pi_host.systemd("trade-test",True)
-            run.assert_any_call(["systemctl","--user","disable","--now","trade-test-data.timer"])
+            run.assert_any_call(["systemctl","--user","restart","trade-test-data.timer"])
 
     def test_existing_folder_and_python_probe(self):
         import subprocess

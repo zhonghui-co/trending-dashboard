@@ -8,6 +8,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import tarfile
@@ -16,6 +17,9 @@ import urllib.request
 import webbrowser
 
 import package_product
+from pi_window import LAN_NAME, PORT, YEARS, rolling_floor
+import pi_seed
+import pi_transfer
 
 ROOT=Path(__file__).resolve().parent
 REV=package_product.REVISION
@@ -57,7 +61,20 @@ def connection(host,port,user,password,tmp):
     try:yield remote
     finally:subprocess.run(args+["-O","exit",host],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
 
-def payload(runtime,seed):
+def verify_lan_name(remote):
+    # SSH can use a numeric address. Check the Mac's mDNS answer against the
+    # Pi's own interfaces before stopping an existing workbench for upgrade.
+    try:
+        records=socket.getaddrinfo(LAN_NAME,PORT,socket.AF_INET,socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise RuntimeError(f"Mac 无法解析 {LAN_NAME}，请确认已连接树莓派所在局域网。") from exc
+    resolved={r[4][0] for r in records}
+    addresses=set(remote("hostname -I",stdout=subprocess.PIPE,text=True).stdout.split())
+    if not resolved or not resolved<=addresses:
+        raise RuntimeError(f"{LAN_NAME} 的 IPv4 地址与当前 SSH 目标不一致，部署已停止。")
+
+
+def payload(runtime,seed,preview_root=None):
     files=set(package_product.application_files())
     files.update(f for f in (ROOT/"assets/reading").glob("*") if re.fullmatch(r"[a-f0-9]{16}\.(pdf|txt)",f.name))
     if (ROOT/"assets/course.html").is_file():files.add(ROOT/"assets/course.html")
@@ -75,6 +92,13 @@ def payload(runtime,seed):
             folder=ROOT/"data/releases"/version
             cat=json.loads((folder/"catalog.js").read_text().split("=",1)[1].strip().rstrip(";"))
             if cat.get("version")!=version:raise ValueError("快照目录与版本不符。")
+            if preview_root is not None and pi_seed.first_day(cat)<rolling_floor():
+                data=preview_root/"data"
+                preview=pi_seed.compact(folder,data,rolling_floor())
+                if preview:
+                    files.update((data/"releases"/preview).iterdir())
+                    files.add(data/"current.js")
+                return sorted(files)
             parts={s[2] for s in cat["stocks"]}
             if cat.get("nameHistoryPart") is not None:parts.add(cat["nameHistoryPart"])
             for years in (cat.get("chartHistory") or {}).get("pages",{}).values():parts.update(years.values())
@@ -101,14 +125,25 @@ else
     abi=gnu; if ldd --version 2>&1 | grep -qi musl; then abi=musl; fi
     echo "$cpu-unknown-linux-$abi"
 fi
-if [ -s "$1/state/tushare/market.sqlite" ] || grep -Eq '[0-9]{8}-[0-9a-f]{8}' "$1/data/current.js" 2>/dev/null; then echo existing; else echo fresh; fi
+if [ -s "$1/state/tushare/pi-import.json" ]; then echo seeded
+elif [ -s "$1/state/tushare/market.sqlite" ] || grep -Eq '[0-9]{8}-[0-9a-f]{8}' "$1/data/current.js" 2>/dev/null; then echo existing; else echo fresh; fi
 """
 UPLOAD="""set -eu
 umask 077
 mkdir -p "$1"
 stage=$(mktemp -d "$1/.pi-deploy.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
+echo '树莓派正在接收并解压部署包…' >&2
 tar -xzf - -C "$stage"
+echo '接收完毕，正在树莓派核验文件与现有行情日期…' >&2
+sh "$stage/start.sh" scheduler/pi_host.py verify "$1"
+if [ -f "$1/scheduler/pi_host.py" ]; then
+    echo '核验通过，正在停止工作台和本项目的数据任务…' >&2
+    sh "$1/start.sh" - <"$stage/scheduler/pi_stop.py"
+fi
+echo '正在安装程序并切换行情…' >&2
 sh "$stage/start.sh" scheduler/pi_host.py install "$1"
 """
 KEY="""set -eu
@@ -122,13 +157,35 @@ mv -f -- "$tmp" "$1/tushare.key"
 def shell(script,folder):
     return shlex.join(["sh","-c",script,"pi-deploy",folder])
 
+def import_state(remote,folder,doc):
+    script='''set -eu
+if [ ! -d "$1" ]; then echo upload; exit 0; fi
+cd "$1" || exit 1
+if [ -f "state/.pi-incoming-$2/pi-import.json" ]; then echo resume
+elif [ -f state/pi-import-pending.json ]; then echo journal; cat state/pi-import-pending.json
+elif [ -s state/tushare/market.sqlite ] && [ -s state/tushare/stocks.sqlite ] && [ -s state/tushare/verified.json ] && [ -s state/tushare/pi-import.json ] && grep -Fxq "window.TRelease=\\"$2\\";" data/current.js; then
+    echo active; cat state/tushare/pi-import.json
+else echo upload
+fi'''
+    command=shlex.join(["sh","-c",script,"pi-import",folder,doc["version"]])
+    mode,_,details=remote(command,stdout=subprocess.PIPE,text=True).stdout.partition("\n")
+    if mode=="journal" and json.loads(details).get("version")==doc["version"]:return "resume"
+    if mode=="active" and json.loads(details)==doc:return "active"
+    return "resume" if mode=="resume" else "upload"
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--open",action="store_true",help="成功后打开浏览器")
     p.add_argument("--empty",action="store_true",help="首次只传应用，由树莓派拉取行情")
+    p.add_argument("--import-data",action="store_true",help="从 Mac 导入核验过的滚动八年数据库、指标和快照")
+    p.add_argument("--prepare-data",action="store_true",help="仅在 Mac 生成可复用的八年行情导入包")
     p.add_argument("--stop",action="store_true",help="停止已部署的工作台和行情任务，关闭自动启动")
     args=p.parse_args()
-    if args.stop and (args.open or args.empty):p.error("--stop 须单独使用")
+    if sum((args.empty,args.stop,args.import_data,args.prepare_data))>1 or (args.stop or args.prepare_data) and args.open:
+        p.error("请选择一种部署模式。")
+    if args.prepare_data:
+        print("已准备八年行情",pi_transfer.build_cache())
+        return
     host,port,user,folder,password,token=config(require_token=not args.stop)
     print(f"连接 {user}@{host}:{port} → {folder}",flush=True)
     with tempfile.TemporaryDirectory(prefix="pi-",dir="/tmp") as path:
@@ -138,29 +195,67 @@ def main():
                 with (ROOT/"scheduler/pi_stop.py").open("rb") as source:
                     remote(shlex.join(["sh",folder+"/start.sh","-"]),stdin=source)
                 return
+            verify_lan_name(remote)
             runtime,state=remote(shell(PROBE,folder),stdout=subprocess.PIPE,text=True).stdout.strip().splitlines()
-            files=payload(None if runtime=="system" else runtime,state=="fresh" and not args.empty)
+            preview_root=tmp/"preview"
+            include_data=args.import_data or (state!="seeded" and not args.empty and (ROOT/"state/tushare/verified.json").is_file())
+            bundle=pi_transfer.build_cache() if include_data else None
+            requested_version=None
+            resume=None
+            if bundle:
+                manifest=pi_transfer.read(bundle/"manifest.json")
+                requested_version=manifest["version"]
+                print("八年行情",manifest["first"],"至",manifest["last"],manifest["days"],"个交易日。",flush=True)
+                mode=import_state(remote,folder,manifest)
+                if mode=="resume":
+                    print("发现上次导入已落盘的行情，将在树莓派重新校验并继续切换。",flush=True)
+                    resume=tmp/"pi-resume.json"
+                    pi_transfer.write(resume,dict(manifest=manifest,releaseHash=pi_transfer.digest(bundle/"data/releases"/requested_version/"checksums.json")))
+                    bundle=None
+                elif mode=="active":
+                    print("树莓派已有这一版行情，继续更新程序和定时任务。",flush=True)
+                    bundle=None
+            files=payload(None if runtime=="system" else runtime,not requested_version and state=="fresh" and not args.empty,preview_root)
+            if bundle:files.extend(pi_transfer.manifest_files(bundle))
             size=sum(f.stat().st_size for f in files)
-            print(f"正在准备并上传 {size/1024**2:.0f} MiB 文件。",flush=True)
+            if bundle:
+                disk=remote(shell('p=$1; while [ ! -d "$p" ]; do p=$(dirname "$p"); done; df -Pk "$p" | tail -1',folder),stdout=subprocess.PIPE,text=True)
+                available=int(disk.stdout.split()[3])*1024
+                print(f"树莓派可用 {available/1024**3:.2f} GiB，本次导入需 {size/1024**3+1.5:.2f} GiB（含预留空间）。",flush=True)
+                if available<size+1536*1024**2:raise ValueError(f"需要 {size/1024**3:.2f} GiB 导入空间另加 1.5 GiB 余量，当前可用 {available/1024**3:.2f} GiB。")
+            print(f"正在 Mac 打包 {size/1024**2:.0f} MiB 文件…",flush=True)
             archive=tmp/"app.tar.gz"
             with tarfile.open(archive,"w:gz",compresslevel=1) as tar:
-                for f in files:tar.add(f,arcname=f.relative_to(ROOT),recursive=False)
+                for f in files:
+                    base=preview_root if preview_root in f.parents else ROOT
+                    arcname=Path("pi-data")/f.relative_to(bundle) if bundle and bundle in f.parents else f.relative_to(base)
+                    tar.add(f,arcname=arcname,recursive=False)
+                if resume:tar.add(resume,arcname=resume.name,recursive=False)
+            print(f"开始通过 SSH 上传压缩包（{archive.stat().st_size/1024**2:.0f} MiB）…",flush=True)
             with archive.open("rb") as stream:remote(shell(UPLOAD,folder),stdin=stream)
+            print("安装完成，正在配置服务并检查北京时间 16:30 的更新任务…",flush=True)
             remote(shell(KEY,folder),input=(token+"\n").encode())
             launch=shlex.join(["sh",folder+"/start.sh","scheduler/pi_host.py","start"])
             result=json.loads(remote(launch,stdout=subprocess.PIPE,text=True).stdout)
-            url=f"http://{host}:{result['port']}/"
+            if result["port"]!=PORT:raise RuntimeError("树莓派没有在 8765 端口就绪。")
+            schedule=result.get("schedule",{})
+            if not (schedule.get("registered") and schedule.get("thisFolder") and schedule.get("beijingClose")=="16:30"):
+                raise RuntimeError("工作台已启动，树莓派 16:30 定时任务尚未启用。")
+            url=f"http://{LAN_NAME}:{PORT}/"
             print("树莓派本机健康检查通过。",url,flush=True)
             client=urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with client.open(url+"api/status",timeout=10) as response:public=json.load(response)
             with client.open(url,timeout=10) as response:page=response.read()
-            if public.get("app")!="zhixing-eod" or not public.get("lanEnabled") or b"assets/app.js" not in page:
+            if public.get("app")!="zhixing-eod" or not public.get("lanEnabled") or not public.get("historyFloor") or b"assets/app.js" not in page:
                 raise RuntimeError("Mac 局域网访问核验失败。")
+            if (public.get("piClose") or {}).get("time")!="16:30":raise RuntimeError("局域网服务的盘后时间尚未更新。")
+            if requested_version and public.get("version")!=requested_version:
+                raise RuntimeError("局域网首页的行情版本与导入包不符。")
             print("局域网访问已核验",url,"\n行情版本",public.get("version") or "首次初始化中",
-                  "\n服务管理",result["mode"],"\n可用磁盘 %.1f GiB"%result["freeGiB"],flush=True)
+                  "\n服务管理",result["mode"],"\n盘后任务：北京时间 16:30（已启用）","\n行情范围：滚动八年，自 "+public["historyFloor"]+" 起","\n可用磁盘 %.1f GiB"%result["freeGiB"],flush=True)
             receipt=ROOT/"state/pi-deployment.json"
             receipt.parent.mkdir(exist_ok=True)
-            record=dict(url=url,mode=result["mode"],version=public.get("version"),freeGiB=result["freeGiB"],
+            record=dict(url=url,schedule=schedule,importedVersion=requested_version,historyYears=YEARS,historyFloor=public["historyFloor"],mode=result["mode"],version=public.get("version"),freeGiB=result["freeGiB"],
                         checkedAt=datetime.datetime.now(datetime.timezone.utc).isoformat())
             with tempfile.NamedTemporaryFile(mode="w",encoding="utf8",dir=receipt.parent,delete=False) as f:
                 json.dump(record,f,ensure_ascii=False)

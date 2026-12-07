@@ -3,6 +3,7 @@ import base64
 import collections
 import hashlib
 import json
+from itertools import repeat
 import os
 import shutil
 import re
@@ -13,6 +14,8 @@ from pathlib import Path
 from chart_history import publish_prefix
 import security_codes
 import moving_averages
+import pi_window
+import job_progress
 import snapshot_integrity
 import stock_names
 from rules import indicator_rows, RULE_VERSION
@@ -35,6 +38,7 @@ def is_current(db,epoch):
     return bool(version and version==meta(db,"published_version") and epoch==meta(db,"history_epoch"))
 
 def publish(db=None, *, history_path=None, activate=True):
+    pi_window.check_space(extra=512*1024**2)
     c=db or connect()
     histfile=history_path or ROOT/"state"/"tushare"/"stocks.sqlite"
     hc=sqlite3.connect(histfile.resolve().as_uri()+"?mode=ro",uri=True) if histfile.is_file() else None
@@ -61,6 +65,7 @@ def publish(db=None, *, history_path=None, activate=True):
     listed=dict(hc.execute("select i.code,i.listed from instrument i where listed is not null and not exists(select 1 from quote q where q.code=i.code and q.day<i.listed)")) if hc else {}
     try:
         for idx,(code,name) in enumerate(names):
+            if idx%100==0:job_progress.report("生成个股快照",completed=idx,expected=len(names),unit="只")
             memberships=bycode[code]; batch=idx//64
             stocks.append([code,name,batch,memberships,listed.get(code)])
             rows=list(c.execute("select day,o,h,l,c,vol,factor,prev,cap,free,flow,up,down from bar where code=? and day>=? order by day",(code,full[max(0,len(full)-550)])))
@@ -71,7 +76,10 @@ def publish(db=None, *, history_path=None, activate=True):
                     where q.code=? and q.day>=? order by q.day""",(code,days[0]))}
             averages=moving_averages.for_stock(hc,code,days[0],days[-1]) if hc else {}
             buf=bytearray()
-            for row,ind in zip(rows,indicator_rows(rows)):
+            # Verified individual metrics take precedence for every packed day.
+            # Only evaluate the historical fallback if a day actually needs it.
+            fallback=indicator_rows(rows) if any(r[0] in ix and r[0] not in official for r in rows) else repeat((0,None,None,None,None,None,None,None))
+            for row,ind in zip(rows,fallback):
                 day,o,h,l,cl,vol,factor,prev,cap,free,flow,up,down=row
                 if day not in ix: continue
                 t=ix[day]; flag,j,w,y,short,long,brick,vr=ind
@@ -118,14 +126,17 @@ def publish(db=None, *, history_path=None, activate=True):
         for t,flat in enumerate(scans):
             scans[t]=base64.b64encode(struct.pack("<"+"H"*len(flat),*flat)).decode("ascii")
         js(dest/"scanner.js","window.TScans=",scans)
+        job_progress.report("生成市场与行业历史快照")
         chart_history=publish_prefix(c,dest,days[0],sectors,(len(stocks)+63)//64)
         dated_names=stock_names.supplement(dest,days,names,meta(c,"security_names",{}))
-        js(dest/"catalog.js","window.TCatalog=",{"historyEpoch":epoch[0] if epoch else None,"sampleRule":"close-to-close-v2","nameHistoryPart":stock_names.PART if dated_names else None,"identityVersion":meta(c,"code_identity"),"codeChanges":security_codes.CHANGES,"lineFlag":True,"source":meta(c,"source"),"chartHistory":chart_history,"stride":29,"days":days,"stocks":stocks,"sectors":sectors,"version":rev,"rule":RULE_VERSION,"membersDate":meta(c,"members_asof"),"seedEnd":meta(c,"seed_end"),"origin":dict(c.execute("select day,source from availability where day>=?",(days[0],))),"flowStatus":dict(c.execute("select day,flow_status from availability where day>=?",(days[0],)))})
+        js(dest/"catalog.js","window.TCatalog=",{"historyFloor":max(pi_window.floor(),meta(c,"window_first") or "") if pi_window.enabled() else None,"historyEpoch":epoch[0] if epoch else None,"sampleRule":"close-to-close-v2","nameHistoryPart":stock_names.PART if dated_names else None,"identityVersion":meta(c,"code_identity"),"codeChanges":security_codes.CHANGES,"lineFlag":True,"source":meta(c,"source"),"chartHistory":chart_history,"stride":29,"days":days,"stocks":stocks,"sectors":sectors,"version":rev,"rule":RULE_VERSION,"membersDate":meta(c,"members_asof"),"seedEnd":meta(c,"seed_end"),"origin":dict(c.execute("select day,source from availability where day>=?",(days[0],))),"flowStatus":dict(c.execute("select day,flow_status from availability where day>=?",(days[0],)))})
         old=current_version()
         previous=dest.parent/old if isinstance(old,str) and re.fullmatch(r"[0-9]{8}-[0-9a-f]{8}",old) else None
+        job_progress.report("校验新快照文件")
         snapshot_integrity.record(dest,previous)
         c.commit()
         if activate:
+            if pi_window.enabled():(dest/pi_window.UNOPENED).touch()
             temp=ROOT/"data"/("."+rev+".js")
             js(temp,"window.TRelease=",rev)
             with c:
@@ -142,6 +153,9 @@ def publish(db=None, *, history_path=None, activate=True):
         raise
     finally:
         if hc:hc.close()
+    if activate and pi_window.enabled():
+        try:pi_window.prune_unopened(dest.parent,rev,old)
+        except OSError as error:print("待重试清理旧快照",error,flush=True)
     print("已发布",rev,len(stocks),"只证券",size,"个交易日",flush=True)
     return rev
 if __name__=="__main__": publish()
